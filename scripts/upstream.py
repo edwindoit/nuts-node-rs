@@ -31,8 +31,13 @@ def shell(suite, a, b=None, *, script="run-test.sh", collector=None, x509=None):
         text=text.replace("${VENDOR_B_CREDENTIAL_ID//#/%23}", "${ENCODED_ID}")
         text=text.replace('RESPONSE=$(curl -s -X DELETE','ENCODED_ID=$(urlencode "$VENDOR_B_CREDENTIAL_ID")\nRESPONSE=$(curl -s -X DELETE')
         text=text.replace("http://localhost:16686","http://"+collector)
-        if a.kind=="rust":
-            text=text.replace('"gorm.Query http-client"','"sqlx.query http-client"')
+        # The Go client creates the gorm.Query span, while the Go server
+        # checks subject existence outside the request context. Check the
+        # actual SQL instrumentation on the client and each Rust process.
+        sql="gorm.Query" if b.kind=="go" else "sqlx.query"
+        if a.kind=="rust" and b.kind=="go":
+            sql+=" sqlx.query"
+        text=text.replace('"gorm.Query http-client"',f'"{sql} http-client"')
         for n in (16,8):
             text=text.replace(f"openssl rand -hex {n}",f"python3 -c 'import secrets; print(secrets.token_hex({n}))'")
     if suite=="oauth-flow/didx509":
@@ -105,18 +110,22 @@ def basic(kind):
         assert report.count("VC considered revoked")==2
     print("PASS  pinned ops/create-subject and oauth-flow/statuslist2021 assertions on",kind)
 
-def auth(kind,postgres=False):
+def auth(server,client,postgres=False):
     from postgres import database
     from iam import A,EMP
     for suite in (["rfc021"] if postgres else ["openid4vp","rfc021"]):
-        a,b=Node(kind),Node(kind)
+        a,b=Node(server),Node(client)
         with ExitStack() as stack:
             stack.enter_context(tls_nodes(a,b))
             collector=stack.enter_context(receiver()) if suite=="rfc021" else None
             for node,name in [(a,"nodeA"),(b,"nodeB")]:
                 flags=[]
                 if postgres:
-                    flags.append("--storage.sql.connection="+stack.enter_context(database()))
+                    db=stack.enter_context(database())
+                    if node.kind=="go":
+                        # goose accepts the postgres URL scheme only.
+                        db=db.replace("postgresql://","postgres://",1)
+                    flags.append("--storage.sql.connection="+db)
                 if suite=="rfc021":
                     if node is a:
                         flags.append("--discovery.server.ids=e2e-test")
@@ -130,12 +139,17 @@ def auth(kind,postgres=False):
                 spans=call("http://"+collector+"/api/traces/"+trace_id)["data"][0]["spans"]
                 clients={s["spanID"] for s in spans if s["processID"]=="nodeB" and "http-client" in s["operationName"]}
                 assert any(s["processID"]=="nodeA" and s["parentID"] in clients for s in spans)
+                for node,name in [(a,"nodeA"),(b,"nodeB")]:
+                    if node is a and node.kind=="go":
+                        continue
+                    expected="gorm.Query" if node.kind=="go" else "sqlx.query"
+                    assert any(s["processID"]==name and expected in s["operationName"] for s in spans), (node.kind,name,expected)
                 # The shell retries the same proof, which is independently a replay.
                 # Also ask for a fresh token with the now revoked credential.
                 req={"authorization_server":a.identity+"/oauth2/vendorA","scope":"test","credentials":[EMP]}
                 result=b.internal(A+"vendorB/request-service-access-token","POST",req,{"Cache-Control":"no-cache"},status=None)
                 assert "access_token" not in result and result["status"]>=400
-        print("PASS  pinned oauth-flow/"+suite,"on",kind,"PostgreSQL" if postgres else "SQLite")
+        print("PASS  pinned oauth-flow/"+suite,client,"->",server,"PostgreSQL" if postgres else "SQLite")
 
 def x509(kind):
     from iam import A,introspect
@@ -159,6 +173,7 @@ if __name__=="__main__":
     for kind in ("go","rust"):
         basic(kind)
         x509(kind)
-        auth(kind)
-    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
-        auth("rust",True)
+    for pair in [("go","go"),("rust","rust"),("go","rust"),("rust","go")]:
+        auth(*pair)
+        if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+            auth(*pair,postgres=True)

@@ -50,6 +50,8 @@ def interop(server,client,postgres=False):
     from postgres import database
     a,b=Node(server),Node(client)
     with tls_nodes(a,b), (database() if postgres else nullcontext()) as db:
+        if db and server=="go":
+            db=db.replace("postgresql://","postgres://",1)
         extra=["--storage.sql.connection="+db] if db else []
         with a.run("--discovery.server.ids="+S,*extra,prepare=service(a)),b.run("--discovery.client.refreshinterval=500ms",prepare=service(a)):
             assert a.internal(I)==b.internal(I)
@@ -96,11 +98,10 @@ def interop(server,client,postgres=False):
             if server=="rust":
                 post(a,vp,400)
                 assert a.internal(Q)==[]
-            if server==client=="rust":
-                report=shell("discovery",a,b)
-                assert report.count("Registration found")==2 and report.count("Registration not found")==2
-                assert "Authorization server URL found" in report
-                print("PASS  pinned discovery/run-test.sh assertions with native services")
+            report=shell("discovery",a,b)
+            assert report.count("Registration found")==2 and report.count("Registration not found")==2
+            assert "Authorization server URL found" in report
+            print("PASS  pinned discovery/run-test.sh",client,"->",server)
     print("PASS  discovery server",server,"client",client,"PostgreSQL" if postgres else "SQLite")
 
 def rollover():
@@ -256,10 +257,11 @@ def refresh():
     print("PASS  automatic discovery renewal with the legacy interval fallback")
 
 if __name__=="__main__":
-    for pair in [("go","rust"),("rust","go"),("rust","rust")]:
+    for pair in [("go","go"),("go","rust"),("rust","go"),("rust","rust")]:
         interop(*pair)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
         interop("rust","go",postgres=True)
+        interop("go","rust",postgres=True)
         replicated_renewal(True)
     rollover()
     refresh()
