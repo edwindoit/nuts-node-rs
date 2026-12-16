@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Measure a fresh v6.2.23 Go build and a Rust release binary on the same host.
+"""Measure the pinned Go reference and one or more Rust binaries on one host.
 
 The loopback-only client verifies every response. Results contain no request
 bodies, tokens, keys, identifiers, connection strings or absolute file paths.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +23,7 @@ from vcr import B, issue, verify
 
 PIN = "9c3bc8e0a2ada88973399f3066d63590df229c6e"
 RELEASE = Path(os.environ.get("RUST_NODE", RUST.parent.parent/"release/nuts-node"))
+WORKLOADS = ("status","did_web","introspect","jwt_vc","ldp_vc","s2s")
 
 def text(*args, cwd=ROOT):
     return subprocess.check_output(args,cwd=cwd,text=True).strip()
@@ -78,17 +81,19 @@ def measure(loader,work,args):
     sample["request_body_bytes"]=len(body.encode())
     return sample
 
-def order(i):
-    return ("go","rust") if i%2==0 else ("rust","go")
+def order(names,i):
+    offset=i%len(names)
+    return names[offset:]+names[:offset]
 
 def run(args,dest):
-    assert text("git","rev-parse","HEAD",cwd=REF)==PIN
-    assert text("git","rev-parse","v6.2.23^{commit}",cwd=REF)==PIN
-    assert not text("git","--no-optional-locks","status","--porcelain",cwd=REF)
+    if "go" in args.binaries:
+        assert text("git","rev-parse","HEAD",cwd=REF)==PIN
+        assert text("git","rev-parse","v6.2.23^{commit}",cwd=REF)==PIN
+        assert not text("git","--no-optional-locks","status","--porcelain",cwd=REF)
     loader=dest/"load"
     subprocess.run(["go","build","-o",loader,ROOT/"scripts/load/main.go"],check=True)
-    binaries={"go":dest/"nuts-go","rust":dest/"nuts-rust"}
-    for kind,src in (("go",GO),("rust",RELEASE)):
+    binaries={kind:dest/("nuts-"+kind) for kind in args.binaries}
+    for kind,src in args.binaries.items():
         shutil.copy2(src,binaries[kind])
     result={
         "spec":"v6.2.23","go_commit":PIN,"rust_commit":text("git","rev-parse","HEAD"),
@@ -96,33 +101,40 @@ def run(args,dest):
         "platform":platform.system()+" "+(platform.mac_ver()[0] or platform.release())+" "+platform.machine(),
         "logical_cpu":os.cpu_count(),
         "sha256":{k:digest(v) for k,v in binaries.items()},
+        "binary_bytes":{k:v.stat().st_size for k,v in binaries.items()},
         "connections":args.connections,"warmup_ms":args.warmup_ms,"measure_ms":args.measure_ms,
         "startup":{k:[] for k in binaries},"runs":{k:[] for k in binaries},
     }
     if platform.system()=="Darwin":
         result["cpu"]=text("sysctl","-n","machdep.cpu.brand_string")
         result["memory_bytes"]=int(text("sysctl","-n","hw.memsize"))
+    @contextmanager
     def start(kind):
-        node=Node(kind)
+        node=Node("go" if kind=="go" else "rust")
         node.binary=binaries[kind]
-        return node.run(prepare=policy,discard_log=True)
+        with node.run(prepare=policy,discard_log=True):
+            yield node
+        if kind!="go" and node.process.returncode!=0:
+            raise RuntimeError(f"{kind} failed to shut down cleanly ({node.process.returncode})")
     # Prime executable and library caches. Each measured launch still gets
     # fresh directories, a new SQL database and its own loopback ports.
     for kind in binaries:
         with start(kind) as node:
             assert node.internal("/status/diagnostics")["status"]["software_version"]=="v6.2.23"
     for i in range(args.startups):
-        for kind in order(i):
+        for kind in order(list(binaries),i):
             with start(kind) as node:
                 result["startup"][kind].append({"ms":round(node.start_ms,3),"rss_kib":rss(node)})
     for i in range(args.trials):
-        for kind in order(i):
+        for kind in order(list(binaries),i):
             with start(kind) as node:
                 work=workloads(node)
                 # Run the write-heavy grant scenario last. Its token and
                 # nonce rows must not carry over to the read measurements.
-                sequence=[name for name in work if name!="s2s"]
-                sequence=sequence[i%len(sequence):]+sequence[:i%len(sequence)]+["s2s"]
+                reads=[name for name in work if name!="s2s" and name in args.only]
+                sequence=order(reads,i) if reads else []
+                if "s2s" in args.only:
+                    sequence.append("s2s")
                 samples={}
                 for name in sequence:
                     test=measure(loader,work[name],args)
@@ -134,6 +146,10 @@ def run(args,dest):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rust",action="append",metavar="NAME=PATH",
+                        help="replace the default Rust binary, repeat to compare builds")
+    parser.add_argument("--no-go",action="store_true",help="train or compare Rust builds alone")
+    parser.add_argument("--only",nargs="+",choices=WORKLOADS,default=WORKLOADS)
     parser.add_argument("--connections",type=int,default=12)
     parser.add_argument("--trials",type=int,default=5)
     parser.add_argument("--startups",type=int,default=21)
@@ -141,6 +157,15 @@ def main():
     parser.add_argument("--warmup-ms",type=int,default=1000)
     parser.add_argument("--out",type=Path,default=ROOT/"bench-results/http.json")
     args=parser.parse_args()
+    if not __debug__:
+        parser.error("benchmark validation requires Python assertions")
+    args.binaries={} if args.no_go else {"go":GO}
+    for spec in args.rust or [f"rust={RELEASE}"]:
+        name,sep,path=spec.partition("=")
+        if (not sep or not re.fullmatch(r"[a-z][a-z0-9_-]*",name)
+                or name=="go" or name in args.binaries or not Path(path).is_file()):
+            parser.error("each Rust build needs a unique lowercase label and a binary path")
+        args.binaries[name]=Path(path)
     if not (1<=args.connections<=64 and 1<=args.trials<=100 and 1<=args.startups<=100
             and 100<=args.measure_ms<=60000 and 0<=args.warmup_ms<=30000):
         parser.error("invalid sample settings")
