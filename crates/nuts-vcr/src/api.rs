@@ -10,6 +10,7 @@ use nuts_core::{Error, Result, now, values};
 use nuts_crypto::strict_json;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 impl Vcr {
     pub fn internal(&self) -> Router {
@@ -43,16 +44,16 @@ impl Vcr {
                 "/internal/vcr/v2/holder/{subject}/vc/search",
                 get(search_wallet),
             )
-            .with_state(self.clone())
+            .with_state(Arc::new(self.clone()))
     }
     pub fn public(&self) -> Router {
         Router::new()
             .route("/statuslist/{did}/{page}", get(status_list))
-            .with_state(self.clone())
+            .with_state(Arc::new(self.clone()))
             .merge(self.issuance_routes())
     }
 }
-async fn issue(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
+async fn issue(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<Json<Value>> {
     Ok(Json(
         v.issue(&strict_json(&body)?)
             .await
@@ -60,12 +61,12 @@ async fn issue(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
             .raw,
     ))
 }
-async fn resolve(State(v): State<Vcr>, Path(id): Path<String>) -> Result<Json<Value>> {
+async fn resolve(State(v): State<Arc<Vcr>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(
         v.registered(&id).await.map_err(|e| e.at("ResolveVC"))?.raw,
     ))
 }
-async fn search(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
+async fn search(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
     if !request.is_object()
         || request
@@ -100,7 +101,7 @@ struct Search {
     subject: Option<String>,
 }
 async fn search_issued(
-    State(v): State<Vcr>,
+    State(v): State<Arc<Vcr>>,
     query: std::result::Result<Query<Search>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Value>> {
     let Query(q) = query.map_err(|_| Error::invalid("invalid credential search query"))?;
@@ -113,7 +114,7 @@ async fn search_issued(
             .await?,
     ))
 }
-async fn revoke(State(v): State<Vcr>, Path(id): Path<String>) -> Result<StatusCode> {
+async fn revoke(State(v): State<Arc<Vcr>>, Path(id): Path<String>) -> Result<StatusCode> {
     v.revoke(&id).await.map_err(|e| e.at("RevokeVC"))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -128,7 +129,7 @@ fn evidence<'a>(request: &'a Value, key: &str) -> Result<Option<&'a Value>> {
     }
     Ok(request.get(key))
 }
-async fn verify_vc(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
+async fn verify_vc(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
     let Some(raw) = evidence(&request, "verifiableCredential")? else {
         return Ok(Json(
@@ -141,7 +142,7 @@ async fn verify_vc(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
         Err(e) => json!({"validity":false,"message":e.detail}),
     }))
 }
-async fn verify_vp(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
+async fn verify_vp(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
     let raw = evidence(&request, "verifiablePresentation")?;
     if request
@@ -181,26 +182,29 @@ async fn verify_vp(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
         Err(e) => json!({"validity":false,"message":e.detail}),
     }))
 }
-async fn present(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
+async fn present(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<Json<Value>> {
     Ok(Json(
         v.create_presentation(&strict_json(&body)?)
             .await
             .map_err(|e| e.at("CreateVP"))?,
     ))
 }
-async fn wallet(State(v): State<Vcr>, Path(subject): Path<String>) -> Result<Json<Value>> {
+async fn wallet(State(v): State<Arc<Vcr>>, Path(subject): Path<String>) -> Result<Json<Value>> {
     let did = v.vdr.subject_did(&subject).await?;
     let records = v.wallet(&did, true).await?;
     Ok(Json(Value::Array(
         records.into_iter().map(|c| c.raw).collect(),
     )))
 }
-async fn search_wallet(State(v): State<Vcr>, Path(subject): Path<String>) -> Result<Json<Value>> {
+async fn search_wallet(
+    State(v): State<Arc<Vcr>>,
+    Path(subject): Path<String>,
+) -> Result<Json<Value>> {
     let did = v.vdr.subject_did(&subject).await?;
     Ok(Json(v.search_wallet(&did).await?))
 }
 async fn load(
-    State(v): State<Vcr>,
+    State(v): State<Arc<Vcr>>,
     Path(subject): Path<String>,
     body: Bytes,
 ) -> Result<StatusCode> {
@@ -211,7 +215,7 @@ async fn load(
     Ok(StatusCode::NO_CONTENT)
 }
 async fn remove(
-    State(v): State<Vcr>,
+    State(v): State<Arc<Vcr>>,
     Path((subject, id)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     let did = v.vdr.subject_did(&subject).await?;
@@ -220,7 +224,7 @@ async fn remove(
         .map_err(|e| e.at("RemoveCredentialFromWallet"))?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn update(v: Vcr, body: Bytes, enabled: bool) -> Result<StatusCode> {
+async fn update(v: Arc<Vcr>, body: Bytes, enabled: bool) -> Result<StatusCode> {
     let request = strict_json(&body)?;
     v.change_trust(
         field(&request, "credentialType")?,
@@ -230,20 +234,23 @@ async fn update(v: Vcr, body: Bytes, enabled: bool) -> Result<StatusCode> {
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn trust(State(v): State<Vcr>, body: Bytes) -> Result<StatusCode> {
+async fn trust(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<StatusCode> {
     update(v, body, true).await
 }
-async fn untrust(State(v): State<Vcr>, body: Bytes) -> Result<StatusCode> {
+async fn untrust(State(v): State<Arc<Vcr>>, body: Bytes) -> Result<StatusCode> {
     update(v, body, false).await
 }
-async fn trusted(State(v): State<Vcr>, Path(kind): Path<String>) -> Result<Json<Vec<String>>> {
+async fn trusted(State(v): State<Arc<Vcr>>, Path(kind): Path<String>) -> Result<Json<Vec<String>>> {
     Ok(Json(v.issuers(&kind, true).await?))
 }
-async fn untrusted(State(v): State<Vcr>, Path(kind): Path<String>) -> Result<Json<Vec<String>>> {
+async fn untrusted(
+    State(v): State<Arc<Vcr>>,
+    Path(kind): Path<String>,
+) -> Result<Json<Vec<String>>> {
     Ok(Json(v.issuers(&kind, false).await?))
 }
 async fn status_list(
-    State(v): State<Vcr>,
+    State(v): State<Arc<Vcr>>,
     OriginalUri(uri): OriginalUri,
     Path((did, page)): Path<(String, i64)>,
 ) -> Result<impl axum::response::IntoResponse> {

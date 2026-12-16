@@ -12,6 +12,7 @@ use nuts_core::{Error, JsonBody, Result, field, values};
 use nuts_crypto::{encrypt, strict_json};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 impl Vdr {
     pub fn internal(&self) -> Router {
@@ -41,7 +42,7 @@ impl Vdr {
         Router::new()
             .route("/iam/{id}/did.json", get(tenant))
             .route("/.well-known/did.json", get(root))
-            .with_state(self.clone())
+            .with_state(Arc::new(self.clone()))
     }
 }
 async fn resolve(
@@ -199,11 +200,11 @@ async fn add_method(
         .map_err(|e| e.at("AddVerificationMethod"))?;
     Ok(Json(json!([method])))
 }
-async fn tenant(State(vdr): State<Vdr>, Path(id): Path<String>) -> Response {
+async fn tenant(State(vdr): State<Arc<Vdr>>, Path(id): Path<String>) -> Response {
     let did = format!("{}:iam:{id}", vdr.root_did());
     hosted(&vdr, &did).await
 }
-async fn root(State(vdr): State<Vdr>) -> Response {
+async fn root(State(vdr): State<Arc<Vdr>>) -> Response {
     hosted(&vdr, vdr.root_did()).await
 }
 async fn hosted(vdr: &Vdr, did: &str) -> Response {
