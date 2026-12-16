@@ -338,6 +338,18 @@ mod tests {
             "credentialSubject":{"id":"did:web:nuts.nl","organization":{"city":"IJbergen","name":"care"}}}).to_string()).unwrap()
     }
     #[test]
+    fn credential_and_holder_algorithms_are_independent() {
+        let map = json!({"jwt_vc":{"alg":["PS256"]},"jwt_vp":{"alg":["PS256"]}});
+        let formats = Formats::parse(Some(&map)).unwrap();
+        assert!(formats.matches("jwt_vc", "PS256"));
+        assert!(!formats.matches("jwt_vc", "ES256"));
+        assert!(formats.allows_vp("jwt_vp", "ES256"));
+        assert!(!formats.allows_vp("jwt_vp", "none"));
+        assert!(!formats.allows_vp("ldp_vp", ld::PROOF));
+        let unknown = Formats::parse(Some(&json!({"jwt_vp":{"alg":["HS256"]}}))).unwrap();
+        assert!(!unknown.allows_vp("jwt_vp", "ES256"));
+    }
+    #[test]
     fn nested_and_mappings() {
         let mut v = json!({"id":"example","input_descriptors":[
             {"id":"a","group":["org"],"constraints":{"fields":[{"id":"city","path":["$.credentialSubject[0].organization.city"],"filter":{"type":"string","const":"IJbergen"}}]}},

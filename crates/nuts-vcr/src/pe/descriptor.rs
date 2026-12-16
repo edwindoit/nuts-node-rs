@@ -45,6 +45,20 @@ impl Formats {
         entry.is_some_and(|supported| proof.is_empty() || supported.iter().any(|p| p == proof))
     }
     pub fn allows_vp(&self, f: &str, alg: &str) -> bool {
+        // v6.2.23 pe.ChooseVPFormat negotiates the envelope format by
+        // name. The holder's DID supplies its own signing algorithm. E.g.
+        // the pinned X509 policy names PS256 for both entries, but a web
+        // holder presents its PS256 credential with an ES256 signature.
+        // Never apply that rule to VC proof algorithms or to JOSE verification.
+        if f == "jwt_vp" {
+            let allowed = nuts_crypto::IAM_ALGORITHMS;
+            if !allowed.contains(&alg) {
+                return false;
+            }
+            if let Some(algs) = self.0.get("jwt_vp") {
+                return algs.iter().any(|a| allowed.contains(&a.as_str()));
+            }
+        }
         !self.0.keys().any(|k| k.ends_with("_vp")) || self.matches(f, alg)
     }
 }

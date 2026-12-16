@@ -4,6 +4,7 @@ use nuts_crypto::{Algorithm, KeyStore};
 use nuts_storage::Tx;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tracing::Instrument;
 use uuid::Uuid;
 
 struct Version {
@@ -27,6 +28,7 @@ impl Vdr {
         sqlx::query_scalar("SELECT id FROM did WHERE subject=$1")
             .bind(subject)
             .fetch_optional(self.db.pool())
+            .instrument(self.db.sql_span("SELECT"))
             .await?
             .ok_or_else(subject_missing)
     }
@@ -34,6 +36,7 @@ impl Vdr {
         sqlx::query_scalar("SELECT subject FROM did WHERE id=$1")
             .bind(did)
             .fetch_optional(self.db.pool())
+            .instrument(self.db.sql_span("SELECT"))
             .await?
             .ok_or_else(subject_missing)
     }
@@ -50,7 +53,7 @@ impl Vdr {
     }
     pub async fn local(&self, did: &str) -> Result<Resolution> {
         let row:Option<(String,i64,i64)>=sqlx::query_as("SELECT raw,CAST(created_at AS BIGINT),CAST(updated_at AS BIGINT) FROM did_document_version WHERE did=$1 ORDER BY version DESC LIMIT 1")
-            .bind(did).fetch_optional(self.db.pool()).await?;
+            .bind(did).fetch_optional(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
         let (raw, created, updated) =
             row.ok_or_else(|| Error::missing("DID document not found"))?;
         Resolution::local(
@@ -117,6 +120,7 @@ impl Vdr {
         if let Ok(None) = sqlx::query("SELECT 1 FROM key_reference WHERE key_name=$1")
             .bind(name)
             .fetch_optional(self.db.pool())
+            .instrument(self.db.sql_span("SELECT"))
             .await
             && self.keys.discard(name).await.is_err()
         {

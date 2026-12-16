@@ -3,6 +3,7 @@ use nuts_core::{Error, Result, now, timestamp};
 use nuts_storage::Tx;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use tracing::Instrument;
 
 fn missing() -> Error {
     Error::missing("credential not found")
@@ -130,7 +131,7 @@ impl Vcr {
     }
     pub async fn wallet(&self, holder: &str, valid_only: bool) -> Result<Vec<Credential>> {
         let records:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN wallet_credential w ON c.id=w.credential_id WHERE w.holder_did=$1 ORDER BY c.id")
-            .bind(holder).fetch_all(self.db.pool()).await?;
+            .bind(holder).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
         let mut result = Vec::with_capacity(records.len());
         for raw in records {
             let credential = Credential::stored(&raw)?;
@@ -165,7 +166,7 @@ impl Vcr {
             return Err(Error::invalid("missing issuer or credential type"));
         }
         let rows:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN issued_credential i ON i.id=c.id WHERE c.issuer=$1 AND c.type=$2 AND ($3='' OR c.subject_id=$3) ORDER BY c.id")
-            .bind(issuer).bind(kind).bind(subject.unwrap_or("")).fetch_all(self.db.pool()).await?;
+            .bind(issuer).bind(kind).bind(subject.unwrap_or("")).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
         rows.iter().map(|r| Credential::stored(r)).collect()
     }
     pub async fn change_trust(&self, kind: &str, issuer: &str, enabled: bool) -> Result<()> {
@@ -183,6 +184,7 @@ impl Vcr {
         Ok(sqlx::query_scalar(query)
             .bind(kind)
             .fetch_all(self.db.pool())
+            .instrument(self.db.sql_span("SELECT"))
             .await?)
     }
     pub async fn registered(&self, id: &str) -> Result<Credential> {
@@ -208,7 +210,7 @@ impl Vcr {
             return Err(Error::invalid("invalid JSON-LD query"));
         }
         self.contexts.validate_terms(query).await?;
-        let rows:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN nuts_registry r ON r.credential_id=c.id WHERE $1=1 OR EXISTS(SELECT 1 FROM nuts_trust t WHERE t.credential_type=c.type AND t.issuer=c.issuer AND t.trusted=1) ORDER BY c.id").bind(i32::from(allow_untrusted)).fetch_all(self.db.pool()).await?;
+        let rows:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN nuts_registry r ON r.credential_id=c.id WHERE $1=1 OR EXISTS(SELECT 1 FROM nuts_trust t WHERE t.credential_type=c.type AND t.issuer=c.issuer AND t.trusted=1) ORDER BY c.id").bind(i32::from(allow_untrusted)).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
         let mut result = Vec::new();
         for row in rows {
             let c = Credential::stored(&row)?;

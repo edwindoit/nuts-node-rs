@@ -8,6 +8,7 @@ use sqlx::{
     any::{AnyConnectOptions, AnyPoolOptions},
 };
 use std::time::Duration;
+use tracing::Instrument;
 
 pub type Tx = Transaction<'static, Any>;
 const MIGRATIONS: &[&str] = &[
@@ -92,6 +93,12 @@ impl Store {
     pub fn sqlite(&self) -> bool {
         self.sqlite
     }
+    /// Span attributes are static metadata. Do not record SQL, parameters or DSNs.
+    pub fn sql_span(&self, operation: &'static str) -> tracing::Span {
+        tracing::info_span!(target: "nuts_sql", "sqlx.query", otel.kind = "client",
+            db.system.name = if self.sqlite { "sqlite" } else { "postgresql" },
+            db.operation.name = operation)
+    }
     pub async fn begin(&self) -> Result<Tx> {
         // Reserve a write slot before issuing read-modify-write statements.
         if self.sqlite {
@@ -143,6 +150,7 @@ impl Store {
                 .bind(space)
                 .bind(key)
                 .fetch_optional(&self.pool)
+                .instrument(self.sql_span("SELECT"))
                 .await?;
         decode(record)
     }
@@ -184,7 +192,7 @@ impl Store {
               ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
               WHERE nuts_session.expires_at<=$5")
               .bind(space).bind(digest(key)).bind(serde_json::to_string(value)?).bind(expires).bind(current)
-              .execute(&self.pool).await?;
+              .execute(&self.pool).instrument(self.sql_span("INSERT")).await?;
         Ok(result.rows_affected() == 1)
     }
     pub async fn once(&self, space: &str, key: &str, expires: i64) -> Result<()> {
@@ -201,13 +209,14 @@ impl Store {
         .bind(digest(key))
         .bind(now())
         .fetch_optional(&self.pool)
+        .instrument(self.sql_span("SELECT"))
         .await?;
         decode(row)
     }
     /// Only one consumer can receive an unexpired authorization code.
     pub async fn take<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
         let row:Option<String>=sqlx::query_scalar("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3 RETURNING payload")
-            .bind(space).bind(digest(key)).bind(now()).fetch_optional(&self.pool).await?;
+            .bind(space).bind(digest(key)).bind(now()).fetch_optional(&self.pool).instrument(self.sql_span("DELETE")).await?;
         decode(row)
     }
     /// Atomically advance a live single-use protocol session. A competing

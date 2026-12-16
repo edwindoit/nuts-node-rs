@@ -1,6 +1,7 @@
 use crate::{BODY_LIMIT, Config, Error, Result};
 use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
+use opentelemetry::{global, propagation::Injector};
 use reqwest::{
     Client, Method, RequestBuilder, StatusCode,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -8,6 +9,8 @@ use reqwest::{
     redirect::Policy,
 };
 use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use url::{Host, Url};
 
 /// Same reserved prefixes as http/client/ssrf.go. Link-local metadata addresses
@@ -128,6 +131,18 @@ impl Resolve for SafeDns {
     }
 }
 
+struct TraceHeaders<'a>(&'a mut HeaderMap);
+impl Injector for TraceHeaders<'_> {
+    fn set(&mut self, name: &str, value: String) {
+        // Only propagate trace context. Never forward cookies or baggage.
+        if name == "traceparent"
+            && let Ok(v) = value.parse()
+        {
+            self.0.insert("traceparent", v);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Outbound {
     inner: Client,
@@ -209,10 +224,29 @@ impl Outbound {
     /// Individual protocols may raise the default cap for large, bounded pages.
     pub async fn send_bounded(&self, request: RequestBuilder, limit: usize) -> Result<Reply> {
         let limit = limit.min(10 * 1024 * 1024);
-        let req = request
+        let mut req = request
             .build()
             .map_err(|_| Error::invalid("invalid HTTP request"))?;
         self.policy.url(req.url())?;
+        let span = tracing::info_span!(target:"nuts_core::request", "http-client",
+            otel.kind="client", http.request.method=%req.method(),
+            http.response.status_code=tracing::field::Empty, otel.status_code=tracing::field::Empty);
+        if !span.is_disabled() {
+            let context = span.context();
+            global::get_text_map_propagator(|p| {
+                p.inject_context(&context, &mut TraceHeaders(req.headers_mut()))
+            });
+        }
+        let result = self.execute(req, limit).instrument(span.clone()).await;
+        if let Ok(reply) = &result {
+            span.record("http.response.status_code", reply.status.as_u16());
+        }
+        if !result.as_ref().is_ok_and(|reply| reply.status.is_success()) {
+            span.record("otel.status_code", "ERROR");
+        }
+        result
+    }
+    async fn execute(&self, req: reqwest::Request, limit: usize) -> Result<Reply> {
         let mut response = self.inner.execute(req).await.map_err(|e| {
             if e.is_timeout() {
                 Error::upstream("request timed out")

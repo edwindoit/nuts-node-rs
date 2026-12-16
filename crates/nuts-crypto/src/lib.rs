@@ -6,6 +6,12 @@ mod jwe;
 mod key;
 mod store;
 
+/// Asymmetric algorithms advertised for v6 IAM. Key type and curve must also
+/// match the algorithm at verification time.
+pub const IAM_ALGORITHMS: [&str; 7] = [
+    "ES256", "EdDSA", "ES384", "ES512", "PS256", "PS384", "PS512",
+];
+
 pub use dpop::{Dpop, ProofTarget};
 pub use jose::{Compact, audience, check_times, strict_json};
 pub use jwe::{decrypt, encrypt, jwe_header};

@@ -2292,6 +2292,7 @@ dependencies = [
  "chrono",
  "humantime",
  "ipnet",
+ "opentelemetry",
  "rand 0.8.8",
  "reqwest",
  "rustls",
@@ -2304,6 +2305,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "url",
  "zeroize",
 ]
@@ -2448,6 +2450,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

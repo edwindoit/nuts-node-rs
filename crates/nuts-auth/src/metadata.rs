@@ -10,9 +10,7 @@ use nuts_crypto::strict_json;
 use serde_json::{Value, json};
 use url::Url;
 
-const ALGS: [&str; 7] = [
-    "ES256", "EdDSA", "ES384", "ES512", "PS256", "PS384", "PS512",
-];
+use nuts_crypto::IAM_ALGORITHMS as ALGS;
 fn formats() -> Value {
     json!({"jwt_vc_json":{"alg_values_supported":ALGS},"jwt_vp_json":{"alg_values_supported":ALGS},
       "ldp_vc":{"proof_type_values_supported":["JsonWebSignature2020"]},

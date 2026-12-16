@@ -92,10 +92,7 @@ impl Dpop {
         if jws.header["typ"] != "dpop+jwt"
             || jws.header.get("x5c").is_some()
             || jws.header.get("kid").is_some()
-            || !matches!(
-                jws.alg()?,
-                "EdDSA" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512"
-            )
+            || !crate::IAM_ALGORITHMS.contains(&jws.alg()?)
         {
             return Err(Error::invalid("invalid DPoP header"));
         }
