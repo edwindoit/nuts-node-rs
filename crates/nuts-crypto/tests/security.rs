@@ -82,9 +82,11 @@ async fn dpop_rejects_bad_claims_and_replays_but_does_not_burn_a_valid_attempt()
         thumb
     );
     let mut again = claims;
-    again["iat"] = (now() - 1).into();
+    // Derive from the original proof. The clock may have advanced to
+    // the next second during the preceding signature checks.
+    again["iat"] = (again["iat"].as_i64().unwrap() - 1).into();
     let replay = sign(&key, &header, &serde_json::to_vec(&again).unwrap());
-    assert_ne!(signed, replay);
+    assert!(signed != replay);
     assert!(Dpop::verify(&store, &replay, request(), 5).await.is_err());
 }
 

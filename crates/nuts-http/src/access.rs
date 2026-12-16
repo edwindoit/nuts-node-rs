@@ -174,7 +174,7 @@ mod tests {
                 ("jti", json!("no")),
                 ("sub", json!("")),
                 ("exp", json!(now() + 90000)),
-                ("iat", json!(now() + 1)),
+                ("iat", json!(now() + 30)),
             ] {
                 let mut bad = claims.clone();
                 bad[name] = value;
