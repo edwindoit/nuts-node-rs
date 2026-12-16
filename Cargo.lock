@@ -2425,6 +2425,7 @@ version = "6.2.23"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
+ "moka",
  "nuts-core",
  "nuts-crypto",
  "rcgen",
@@ -2433,6 +2434,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
  "webpki-roots 1.0.12",

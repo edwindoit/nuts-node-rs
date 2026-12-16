@@ -34,7 +34,7 @@ async fn setup() -> Result<(tempfile::TempDir, Discovery, String)> {
         &cfg,
         db.clone(),
         keys,
-        Pki::from_config(&cfg)?,
+        Pki::from_config(&cfg).await?,
         http.clone(),
     )?;
     vdr.create(Some("test")).await?;

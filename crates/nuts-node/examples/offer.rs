@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     }
     let db = Store::open(&cfg).await?;
     let keys = KeyStore::open(&cfg, db.clone()).await?;
-    let pki = Pki::from_config(&cfg)?;
+    let pki = Pki::from_config(&cfg).await?;
     let http = Outbound::with_tls(&cfg, Some(pki.tls(&cfg).await?)).await?;
     let vdr = Vdr::new(&cfg, db.clone(), keys, pki, http.clone())?;
     let vcr = Vcr::new(&cfg, db.clone(), vdr, http).await?;

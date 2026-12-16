@@ -53,7 +53,7 @@ config:
   http.cache: Bounded did:web cache
   httpclient.timeout: Implemented
   internalratelimiter: No DAG writes, upstream limiter inactive for web only
-  pki: Implemented for signed denylist
+  pki: Signed denylist and bounded direct CRL validation
   storage.sql.connection: SQLite and PostgreSQL
   storage.sql.rdsiam: Omitted cloud IAM
   storage.session: SQL sessions only

@@ -43,6 +43,9 @@ func main() {
 	}
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	cert := must(x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey))
+	if err := os.WriteFile(os.Args[1]+".server", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert}), 0600); err != nil {
+		log.Fatal(err)
+	}
 	// The pinned OpenID4VCI client uses a separate mutual TLS config.
 	// Only its ephemeral client key is exported to the private test directory.
 	clientKey := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))

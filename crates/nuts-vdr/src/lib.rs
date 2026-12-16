@@ -130,12 +130,15 @@ impl Vdr {
             }
             "key" => methods::key(did, id)?,
             "jwk" => methods::jwk(did, id)?,
-            "x509" => x509::document(
-                did,
-                id,
-                header.ok_or_else(|| Error::invalid("no x5c header found"))?,
-                &self.pki,
-            )?,
+            "x509" => {
+                x509::document(
+                    did,
+                    id,
+                    header.ok_or_else(|| Error::invalid("no x5c header found"))?,
+                    &self.pki,
+                )
+                .await?
+            }
             _ => return Err(Error::invalid("DID method not supported")),
         };
         Ok(Arc::new(Resolution::new(document)))

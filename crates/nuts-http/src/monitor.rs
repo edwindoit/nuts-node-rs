@@ -81,12 +81,14 @@ async fn health(State(m): State<Arc<Monitor>>) -> Response {
         "crypto.filesystem"
     };
     let mut details = json!({"storage.sql":{"status":state(storage)},"storage.session":{"status":state(storage)},(kind):{"status":state(crypto)}});
+    let stale = m.pki.crls_stale();
+    details["pki.crl"] = json!({"status":if stale {"UNKNOWN"}else{"UP"}});
     if m.pki.enabled() {
         details["pki.denylist"] = json!({"status":if m.pki.stale(){"UNKNOWN"}else{"UP"}})
     }
     let (code, status) = if !storage || !crypto {
         (StatusCode::SERVICE_UNAVAILABLE, "DOWN")
-    } else if m.pki.stale() {
+    } else if stale || m.pki.stale() {
         (StatusCode::OK, "UNKNOWN")
     } else {
         (StatusCode::OK, "UP")

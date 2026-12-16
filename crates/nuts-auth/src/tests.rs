@@ -23,7 +23,7 @@ async fn fixture() -> Result<(tempfile::TempDir, Auth)> {
         &cfg,
         db.clone(),
         keys.clone(),
-        Pki::from_config(&cfg)?,
+        Pki::from_config(&cfg).await?,
         http.clone(),
     )?;
     vdr.create(Some("subject")).await?;

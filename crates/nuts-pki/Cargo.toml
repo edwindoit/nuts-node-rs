@@ -13,6 +13,7 @@ workspace = true
 nuts-core.workspace = true
 nuts-crypto.workspace = true
 arc-swap.workspace = true
+moka.workspace = true
 x509-parser.workspace = true
 rustls-webpki.workspace = true
 rustls-pki-types.workspace = true
@@ -26,3 +27,4 @@ webpki-roots.workspace = true
 zeroize.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
+time = "0.3"

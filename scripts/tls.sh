@@ -23,3 +23,4 @@ go build -mod=readonly -o "$out/nuts-offer-driver" "$here/oracle-ca/init.go" "$h
 go build -mod=readonly -o "$out/check-proof" "$here/oracle-ca/proof.go"
 go build -mod=readonly -o "$out/collector" "$here/oracle-ca/collector.go"
 go build -mod=readonly -o "$out/x509-vc" "$here/oracle-ca/x509.go"
+go build -mod=readonly -o "$out/sign-denylist" "$here/oracle-ca/denylist.go"

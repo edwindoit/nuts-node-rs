@@ -57,7 +57,7 @@ class Node:
         self.identity = self.pub
         self.ca = None
     @contextmanager
-    def run(self, *extra, prepare=None, workdir=None, issuer_driver=False):
+    def run(self, *extra, prepare=None, workdir=None, issuer_driver=False, environment=None):
         with tempfile.TemporaryDirectory(prefix=f"nuts-{self.kind}-") as tmp:
             directory = Path(workdir or tmp)
             if prepare:
@@ -74,6 +74,7 @@ class Node:
             args.extend(extra)
             env = {k:v for k,v in os.environ.items() if not k.startswith("NUTS_")}
             env["NUTS_PKI_DENYLIST_URL"] = ""
+            env.update(environment or {})
             if self.ca:
                 env["NUTS_INTEROP_CA"]=str(self.ca)
             with (directory/"process.log").open("wb") as log:

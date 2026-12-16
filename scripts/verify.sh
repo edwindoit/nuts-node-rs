@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+export REF="${REF:-/tmp/nuts-node-v6.2.23}"
+export NUTS_TOOLS="${NUTS_TOOLS:-/tmp/nuts-tools}"
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -26,6 +28,8 @@ if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     python3 scripts/openid4vp.py
     python3 scripts/authorization_code.py
     python3 scripts/upstream.py
+    cargo test --locked -p nuts-pki -- --ignored
+    python3 scripts/denylist.py
     if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-offer-driver" ]; then
         cargo build --locked -p nuts-node --example offer
         python3 scripts/issuance.py

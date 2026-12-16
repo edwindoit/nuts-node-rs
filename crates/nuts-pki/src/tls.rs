@@ -14,6 +14,50 @@ use zeroize::Zeroizing;
 struct CheckedServer {
     standard: Arc<WebPkiServerVerifier>,
     pki: Pki,
+    extra_roots: Vec<CertificateDer<'static>>,
+}
+impl CheckedServer {
+    fn check(&self, end: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>]) -> Result<()> {
+        if intermediates.len() > 10 {
+            return Err(super::bad());
+        }
+        // Use the issuer certificate for authenticated CRLs. The last trust
+        // anchor can be omitted from TLS and provided in the configured PEM.
+        for (i, der) in std::iter::once(end).chain(intermediates).enumerate() {
+            self.pki.check(der)?;
+            let cert = super::parse(der)?;
+            if cert.issuer() == cert.subject() {
+                continue;
+            }
+            let issuer = intermediates
+                .iter()
+                .skip(i)
+                .chain(&self.extra_roots)
+                .find(|candidate| {
+                    super::parse(candidate).is_ok_and(|ca| {
+                        ca.subject() == cert.issuer()
+                            && ca.is_ca()
+                            && cert.verify_signature(Some(ca.public_key())).is_ok()
+                    })
+                });
+            if let Some(issuer) = issuer {
+                self.pki.check(issuer)?;
+                self.pki.check_cached_crls(&cert, issuer)?;
+            } else if !self.pki.0.softfail
+                && cert
+                    .get_extension_unique(
+                        &x509_parser::oid_registry::OID_X509_EXT_CRL_DISTRIBUTION_POINTS,
+                    )
+                    .map_err(|_| super::bad())?
+                    .is_some()
+            {
+                return Err(Error::forbidden(
+                    "certificate revocation issuer unavailable",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 impl std::fmt::Debug for CheckedServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -32,11 +76,8 @@ impl ServerCertVerifier for CheckedServer {
         let result =
             self.standard
                 .verify_server_cert(end, intermediates, server_name, ocsp, time)?;
-        for cert in std::iter::once(end).chain(intermediates) {
-            self.pki.check(cert).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
-            })?;
-        }
+        self.check(end, intermediates)
+            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked))?;
         Ok(result)
     }
     fn verify_tls12_signature(
@@ -63,15 +104,16 @@ impl Pki {
     pub async fn tls(&self, cfg: &Config) -> Result<ClientConfig> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut extra_roots = Vec::new();
         let path = cfg.get("tls.truststorefile");
         if !path.is_empty()
             && (path != "./config/ssl/truststore.pem" || tokio::fs::try_exists(path).await?)
         {
             let data = tokio::fs::read(path).await?;
             for cert in CertificateDer::pem_slice_iter(&data) {
-                roots
-                    .add(cert.map_err(|_| Error::invalid("invalid trust store"))?)
-                    .map_err(|_| Error::invalid("invalid CA"))?;
+                let cert = cert.map_err(|_| Error::invalid("invalid trust store"))?;
+                extra_roots.push(cert.clone().into_owned());
+                roots.add(cert).map_err(|_| Error::invalid("invalid CA"))?;
             }
         }
         let standard =
@@ -86,20 +128,26 @@ impl Pki {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(CheckedServer {
                 standard,
+                extra_roots,
                 pki: self.clone(),
             }));
-        if cfg.get("tls.certfile").is_empty() {
-            return Ok(builder.with_no_client_auth());
-        }
-        let pem = tokio::fs::read(cfg.get("tls.certfile")).await?;
-        let chain = CertificateDer::pem_slice_iter(&pem)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| Error::invalid("invalid TLS certificates"))?;
-        let key = Zeroizing::new(tokio::fs::read(cfg.get("tls.certkeyfile")).await?);
-        let key = PrivateKeyDer::from_pem_slice(&key)
-            .map_err(|_| Error::invalid("invalid TLS private key"))?;
-        builder
-            .with_client_auth_cert(chain, key)
-            .map_err(|_| Error::invalid("TLS certificate mismatch"))
+        let mut client = if cfg.get("tls.certfile").is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            let pem = tokio::fs::read(cfg.get("tls.certfile")).await?;
+            let chain = CertificateDer::pem_slice_iter(&pem)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::invalid("invalid TLS certificates"))?;
+            let key = Zeroizing::new(tokio::fs::read(cfg.get("tls.certkeyfile")).await?);
+            let key = PrivateKeyDer::from_pem_slice(&key)
+                .map_err(|_| Error::invalid("invalid TLS private key"))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|_| Error::invalid("TLS certificate mismatch"))?
+        };
+        // A resumed session skips certificate verification. Check the current
+        // denylist and revocation state on every new connection.
+        client.resumption = rustls::client::Resumption::disabled();
+        Ok(client)
     }
 }

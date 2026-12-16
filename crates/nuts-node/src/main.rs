@@ -35,8 +35,7 @@ async fn main() -> Result<()> {
 async fn serve(config: Arc<Config>) -> Result<()> {
     let db = Store::open(&config).await?;
     let keys = KeyStore::open(&config, db.clone()).await?;
-    let pki = Pki::from_config(&config)?;
-    let bootstrap = Outbound::new(&config).await?;
+    let pki = Pki::from_config(&config).await?;
     let outbound = Outbound::with_tls(&config, Some(pki.tls(&config).await?)).await?;
     let vdr = nuts_vdr::Vdr::new(
         &config,
@@ -65,7 +64,7 @@ async fn serve(config: Arc<Config>) -> Result<()> {
         .await?;
     let stop = CancellationToken::new();
     let signal = tokio::spawn(shutdown(stop.clone()));
-    let refresh = tokio::spawn(pki.maintain(bootstrap));
+    let refresh = tokio::spawn(pki.maintain());
     let poll = tokio::spawn(discovery.maintain());
     let cleanup = tokio::spawn({
         let db = db.clone();

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Certificate validation and atomic, authenticated denylist updates.
+mod crl;
 mod tls;
 use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -23,6 +24,8 @@ struct Snapshot {
     entries: HashSet<Entry>,
 }
 struct Settings {
+    crls: crl::Registry,
+    http: Outbound,
     url: String,
     signer: Option<PublicKey>,
     max_age: i64,
@@ -59,7 +62,7 @@ pub fn x5c(header: &Value) -> Result<Vec<Vec<u8>>> {
 }
 
 impl Pki {
-    pub fn from_config(cfg: &Config) -> Result<Self> {
+    pub async fn from_config(cfg: &Config) -> Result<Self> {
         let url = cfg.get("pki.denylist.url").to_string();
         let signer = if url.is_empty() {
             None
@@ -74,6 +77,9 @@ impl Pki {
             Some(key)
         };
         Ok(Self(Arc::new(Settings {
+            crls: crl::Registry::default(),
+            // No client identities or protocol secrets go to distribution points.
+            http: Outbound::new(cfg).await?,
             url,
             signer,
             max_age: (cfg.integer("pki.maxupdatefailhours") * 3600) as i64,
@@ -111,11 +117,11 @@ impl Pki {
         }));
         Ok(())
     }
-    pub async fn refresh(&self, http: &Outbound) -> Result<()> {
+    pub async fn refresh(&self) -> Result<()> {
         if !self.enabled() {
             return Ok(());
         }
-        let reply = tokio::time::timeout(Duration::from_secs(10), http.get(&self.0.url))
+        let reply = tokio::time::timeout(Duration::from_secs(10), self.0.http.get(&self.0.url))
             .await
             .map_err(|_| Error::upstream("denylist timeout"))??
             .success()?;
@@ -124,12 +130,15 @@ impl Pki {
                 .map_err(|_| Error::invalid("invalid denylist encoding"))?,
         )
     }
-    pub async fn maintain(self, http: Outbound) {
+    pub async fn maintain(self) {
+        tokio::join!(self.maintain_denylist(), self.0.crls.maintain(&self.0.http));
+    }
+    async fn maintain_denylist(&self) {
         if !self.enabled() {
             return;
         }
         loop {
-            let wait = match self.refresh(&http).await {
+            let wait = match self.refresh().await {
                 Ok(()) => 3600,
                 Err(_) => {
                     tracing::warn!("signed denylist refresh failed, retaining prior version");
@@ -164,7 +173,12 @@ impl Pki {
     /// Validate a leaf-first chain up to its self-signed CA. The caller must
     /// independently bind a CA to a trusted DID fingerprint. This method
     /// alone does not make the supplied root an application trust anchor.
-    pub fn verify_pinned_chain(&self, chain: &[Vec<u8>], pinned: usize) -> Result<PublicKey> {
+    pub async fn verify_pinned_chain(&self, chain: &[Vec<u8>], pinned: usize) -> Result<PublicKey> {
+        let key = self.verify_path(chain, pinned)?;
+        self.check_crls(chain).await?;
+        Ok(key)
+    }
+    fn verify_path(&self, chain: &[Vec<u8>], pinned: usize) -> Result<PublicKey> {
         if !(2..=10).contains(&chain.len()) || pinned == 0 || pinned >= chain.len() {
             return Err(bad());
         }
@@ -279,13 +293,15 @@ mod tests {
         let chain = vec![leaf.der().to_vec(), root.as_ref().der().to_vec()];
         let signer = PrivateKey::generate(Algorithm::Ed25519).await.unwrap();
         let pki = Pki(Arc::new(Settings {
+            crls: crl::Registry::default(),
+            http: Outbound::new(&Config::default()).await.unwrap(),
             signer: Some(signer.public()),
             url: String::new(),
             max_age: 3600,
             softfail: true,
             current: ArcSwap::from_pointee(Snapshot::default()),
         }));
-        let pubkey = pki.verify_pinned_chain(&chain, 1).unwrap();
+        let pubkey = pki.verify_pinned_chain(&chain, 1).await.unwrap();
         let cert = parse(&chain[0]).unwrap();
         let entries = json!([{"issuer":"CN=Test CA","serialnumber":cert.serial.to_str_radix(10),"jwkthumbprint":pubkey.thumbprint()}]);
         pki.install(
@@ -301,14 +317,15 @@ mod tests {
         );
         assert_eq!(
             pki.verify_pinned_chain(&chain, 1)
+                .await
                 .unwrap_err()
                 .status
                 .as_u16(),
             403
         );
-        assert!(pki.verify_pinned_chain(&chain, 0).is_err());
+        assert!(pki.verify_pinned_chain(&chain, 0).await.is_err());
         let mut invalid = chain.clone();
         invalid[0][12] ^= 1;
-        assert!(pki.verify_pinned_chain(&invalid, 1).is_err());
+        assert!(pki.verify_pinned_chain(&invalid, 1).await.is_err());
     }
 }

@@ -12,7 +12,7 @@ use x509_parser::{
 fn invalid() -> Error {
     Error::invalid("invalid did:x509 policy or chain")
 }
-pub fn document(did: &str, reference: &str, header: &Value, pki: &Pki) -> Result<Value> {
+pub async fn document(did: &str, reference: &str, header: &Value, pki: &Pki) -> Result<Value> {
     let mut parts = reference.split("::");
     let mut id = parts.next().ok_or_else(invalid)?.split(':');
     let (Some("0"), Some(hash), Some(expected), None) =
@@ -35,7 +35,9 @@ pub fn document(did: &str, reference: &str, header: &Value, pki: &Pki) -> Result
             break;
         }
     }
-    let public = pki.verify_pinned_chain(&chain, pinned.ok_or_else(invalid)?)?;
+    let public = pki
+        .verify_pinned_chain(&chain, pinned.ok_or_else(invalid)?)
+        .await?;
     let leaf = parse(&chain[0])?;
     for clause in parts {
         let mut words = clause.split(':');
@@ -179,8 +181,8 @@ mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
-    #[test]
-    fn fingerprint_and_identity_are_both_required() {
+    #[tokio::test]
+    async fn fingerprint_and_identity_are_both_required() {
         let mut ca = CertificateParams::default();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.distinguished_name.push(DnType::CommonName, "Test CA");
@@ -191,12 +193,26 @@ mod tests {
         let fp = nuts_core::digest(root.as_ref().der());
         let signed =
             json!({"x5c":[STANDARD.encode(leaf.der()),STANDARD.encode(root.as_ref().der())]});
-        let pki = Pki::from_config(&nuts_core::Config::default()).unwrap();
+        let pki = Pki::from_config(&nuts_core::Config::default())
+            .await
+            .unwrap();
         let reference = format!("0:sha256:{fp}::subject:O:A%20B::san:dns:node.test");
-        let resolve = |id: &str| document(&format!("did:x509:{id}"), id, &signed, &pki);
-        assert!(resolve(&reference).is_ok());
-        assert!(resolve(&reference.replace("node.test", "wrong.test")).is_err());
-        assert!(resolve(&reference.replace(&fp, &nuts_core::digest(leaf.der()))).is_err());
-        assert!(resolve(&reference.replace("subject", "unknown")).is_err());
+        let resolve = async |id: &str| document(&format!("did:x509:{id}"), id, &signed, &pki).await;
+        assert!(resolve(&reference).await.is_ok());
+        assert!(
+            resolve(&reference.replace("node.test", "wrong.test"))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve(&reference.replace(&fp, &nuts_core::digest(leaf.der())))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve(&reference.replace("subject", "unknown"))
+                .await
+                .is_err()
+        );
     }
 }

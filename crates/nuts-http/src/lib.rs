@@ -229,7 +229,7 @@ mod tests {
         .unwrap();
         let db = Store::memory().await.unwrap();
         let keys = KeyStore::open(&cfg, db.clone()).await.unwrap();
-        let pki = Pki::from_config(&cfg).unwrap();
+        let pki = Pki::from_config(&cfg).await.unwrap();
         let routers = Routes::default()
             .assemble(Arc::new(cfg), db, keys, pki)
             .await
