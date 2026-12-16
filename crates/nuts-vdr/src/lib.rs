@@ -232,10 +232,15 @@ impl Vdr {
         let resolution = self.resolve(did, header).await?;
         let doc = &resolution.document;
         let matches = |id: &str| id == kid || id.strip_prefix('#') == Some(fragment);
-        let reference = values(&doc[relation])
+        let mut references = values(&doc[relation])
             .iter()
-            .find(|r| r.as_str().or_else(|| r["id"].as_str()).is_some_and(matches))
+            .filter(|r| r.as_str().or_else(|| r["id"].as_str()).is_some_and(matches));
+        let reference = references
+            .next()
             .ok_or_else(|| Error::invalid("key not authorized for proof purpose"))?;
+        if references.next().is_some() {
+            return Err(Error::invalid("ambiguous verification relationship"));
+        }
         let mut methods = values(&doc["verificationMethod"])
             .iter()
             .filter(|vm| vm["id"].as_str().is_some_and(matches));
@@ -250,27 +255,32 @@ impl Vdr {
             return Err(Error::invalid("ambiguous or foreign verification method"));
         }
         let jwk = &vm["publicKeyJwk"];
-        if let Some(alg) = header.and_then(|h| h.get("alg"))
-            && jwk.get("alg").is_some_and(|a| a != alg)
-        {
-            return Err(Error::invalid("key algorithm mismatch"));
+        if relation == "keyAgreement" {
+            if jwk.get("use").is_some_and(|v| v != "enc")
+                || jwk.get("key_ops").is_some_and(|v| {
+                    v.as_array().is_none_or(|ops| {
+                        !ops.iter().any(|op| {
+                            matches!(
+                                op.as_str(),
+                                Some("deriveKey" | "deriveBits" | "encrypt" | "wrapKey")
+                            )
+                        })
+                    })
+                })
+            {
+                return Err(Error::invalid("not a key agreement key"));
+            }
+            PublicKey::from_jwk(jwk)
+        } else {
+            PublicKey::verification_jwk(jwk, header.and_then(|h| h["alg"].as_str()))
         }
-        if relation != "keyAgreement"
-            && (jwk["use"] == "enc"
-                || jwk
-                    .get("key_ops")
-                    .is_some_and(|ops| !values(ops).iter().any(|op| op == "verify")))
-        {
-            return Err(Error::invalid("not a signature key"));
-        }
-        PublicKey::from_jwk(jwk)
     }
     /// Resolve the protected key by its declared purpose. Never use an
     /// embedded JWK in place of the issuer's authorized signing key.
     pub async fn verify_jwt(&self, token: &str, relation: &str) -> Result<(String, Value)> {
         let jws = Compact::parse(token)?;
         let kid = jws.kid()?;
-        let key = self.key(kid, relation, Some(&jws.header)).await?;
+        let key = self.key(kid, relation, Some(jws.header())).await?;
         let claims = jws.claims(&key)?;
         let controller = kid
             .split_once('#')

@@ -37,7 +37,7 @@ pub enum PrivateKey {
     P384(p384::ecdsa::SigningKey),
     Rsa(Box<rsa::KeyPair>),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PublicKey {
     Ed25519(ed25519_dalek::VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
@@ -92,9 +92,13 @@ impl PrivateKey {
                     p384::SecretKey::from_sec1_der(der.as_bytes()).map(|k| Self::P384(k.into()))
                 })
                 .map_err(|_| invalid()),
-            "RSA PRIVATE KEY" => rsa::KeyPair::from_der(der.as_bytes())
-                .map(|k| Self::Rsa(Box::new(k)))
-                .map_err(|_| invalid()),
+            "RSA PRIVATE KEY" => {
+                let key = rsa::KeyPair::from_der(der.as_bytes()).map_err(|_| invalid())?;
+                if key.public_modulus_len() < 256 {
+                    return Err(invalid());
+                }
+                Ok(Self::Rsa(Box::new(key)))
+            }
             _ => Err(invalid()),
         }
     }
@@ -211,6 +215,28 @@ impl PublicKey {
             .try_into()
             .map_err(|_| invalid())?;
         Ok(Self::Rsa { n, e })
+    }
+    /// Enforce optional RFC 7517 restrictions when a public JWK authorizes
+    /// signature verification. Key agreement uses a different purpose.
+    pub fn verification_jwk(jwk: &Value, algorithm: Option<&str>) -> Result<Self> {
+        if jwk.get("use").is_some_and(|v| v != "sig")
+            || jwk.get("key_ops").is_some_and(|v| {
+                v.as_array()
+                    .is_none_or(|ops| ops.len() != 1 || ops[0] != "verify")
+            })
+            || jwk.get("alg").is_some_and(|v| {
+                v.as_str().is_none_or(|a| {
+                    a.is_empty() || a == "none" || algorithm.is_some_and(|alg| a != alg)
+                })
+            })
+        {
+            return Err(Error::invalid("invalid JWK signature constraints"));
+        }
+        let key = Self::from_jwk(jwk)?;
+        if matches!(key, Self::X25519(_)) {
+            return Err(invalid());
+        }
+        Ok(key)
     }
     pub fn from_jwk(jwk: &Value) -> Result<Self> {
         if ["d", "k", "p", "q", "dp", "dq", "qi", "oth"]

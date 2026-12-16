@@ -1,4 +1,4 @@
-use crate::{Compact, PrivateKey, PublicKey, check_times};
+use crate::{Compact, PrivateKey, check_times};
 use nuts_core::{Error, Result, digest, field, now, random_token, secret_eq};
 use nuts_storage::Store;
 use serde_json::json;
@@ -89,19 +89,15 @@ impl Dpop {
             return Err(Error::invalid("DPoP proof too long"));
         }
         let jws = Compact::parse(token)?;
-        if jws.header["typ"] != "dpop+jwt"
-            || jws.header.get("x5c").is_some()
-            || jws.header.get("kid").is_some()
+        if jws.header()["typ"] != "dpop+jwt"
+            || jws.header().get("x5c").is_some()
+            || jws.header().get("kid").is_some()
             || !crate::IAM_ALGORITHMS.contains(&jws.alg()?)
         {
             return Err(Error::invalid("invalid DPoP header"));
         }
-        let jwk = &jws.header["jwk"];
-        if jwk.get("alg").is_some_and(|a| a != &jws.header["alg"]) {
-            return Err(Error::invalid("DPoP algorithm mismatch"));
-        }
-        let key = PublicKey::from_jwk(jwk)?;
-        let claims = jws.claims(&key)?;
+        let key = jws.embedded_key()?;
+        let claims = jws.claims(key)?;
         check_times(&claims, skew, false)?;
         let jti = field(&claims, "jti")?;
         let iat = claims["iat"]

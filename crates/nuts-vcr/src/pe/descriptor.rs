@@ -29,7 +29,12 @@ impl Formats {
                 if supported.is_empty() {
                     return Err(invalid());
                 }
-                f.0.insert(name.trim_end_matches("_json").to_owned(), supported);
+                if f.0
+                    .insert(name.trim_end_matches("_json").to_owned(), supported)
+                    .is_some()
+                {
+                    return Err(invalid());
+                }
             }
         }
         Ok(f)
@@ -123,6 +128,17 @@ impl Descriptor {
         }
         if let Some(s) = c.get("statuses") {
             only(s, &["active", "revoked", "suspended"])?;
+            for state in ["active", "revoked", "suspended"] {
+                if let Some(entry) = s.get(state) {
+                    only(entry, &["directive"])?;
+                    if !matches!(
+                        field(entry, "directive")?,
+                        "required" | "preferred" | "allowed" | "disallowed"
+                    ) {
+                        return Err(invalid());
+                    }
+                }
+            }
             if s["active"]["directive"] == "disallowed"
                 || s["revoked"]["directive"] == "required"
                 || s["suspended"]["directive"] == "required"
@@ -143,10 +159,8 @@ impl Descriptor {
             .collect::<Result<_>>()?;
         for key in ["same_subject", "is_holder"] {
             for entry in list(c, key, 16)? {
-                if entry["directive"] == "preferred" {
-                    continue;
-                }
-                if entry["directive"] != "required" {
+                only(entry, &["field_id", "directive"])?;
+                if entry["directive"] != "required" && entry["directive"] != "preferred" {
                     return Err(invalid());
                 }
                 let ids = list(entry, "field_id", 32)?
@@ -160,6 +174,9 @@ impl Descriptor {
                     .collect::<Result<Vec<_>>>()?;
                 if ids.is_empty() {
                     return Err(invalid());
+                }
+                if entry["directive"] == "preferred" {
+                    continue;
                 }
                 match key {
                     "is_holder" => d.holder_fields.extend(ids),

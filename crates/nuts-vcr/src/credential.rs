@@ -94,7 +94,7 @@ impl Credential {
                 raw.as_str()
                     .ok_or_else(|| Error::invalid("X509Credential requires a JWT"))?,
             )?;
-            nuts_vdr::validate_x509_assertions(&issuer, cs, &jws.header, issued, expires)?;
+            nuts_vdr::validate_x509_assertions(&issuer, cs, jws.header(), issued, expires)?;
         }
         if document.get("credentialStatus").is_some() {
             if !has(&document, "@context", ld::STATUS)
@@ -335,7 +335,7 @@ impl Vcr {
         let document = if let Some(token) = raw.as_str() {
             let jws = Compact::parse(token)?;
             let fallback;
-            let kid = match jws.header.get("kid") {
+            let kid = match jws.header().get("kid") {
                 Some(Value::String(k)) if k.starts_with("did:jwk:") && !k.contains('#') => {
                     fallback = format!("{k}#0");
                     &fallback
@@ -354,7 +354,7 @@ impl Vcr {
             };
             let key = self
                 .vdr
-                .key(kid, "assertionMethod", Some(&jws.header))
+                .key(kid, "assertionMethod", Some(jws.header()))
                 .await?;
             let claims = jws.claims(&key)?;
             if kid.split_once('#').map(|x| x.0) != Some(field(&claims, "iss")?)

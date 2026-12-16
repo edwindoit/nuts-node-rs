@@ -93,13 +93,16 @@ pub fn jwk(did: &str, id: &str) -> Result<Value> {
         .decode(id)
         .or_else(|_| URL_SAFE_NO_PAD.decode(id))
         .map_err(|_| Error::invalid("invalid JWK encoding"))?;
-    let key = PublicKey::from_jwk(&strict_json(&raw)?)?;
+    let jwk = strict_json(&raw)?;
+    let key = PublicKey::from_jwk(&jwk)?;
+    let mut method = verification_method(did, "0", &key);
+    for constraint in ["alg", "use", "key_ops"] {
+        if let Some(value) = jwk.get(constraint) {
+            method["publicKeyJwk"][constraint] = value.clone();
+        }
+    }
     let mut doc = json!({"id":did,"@context":null});
-    add_key(
-        &mut doc,
-        verification_method(did, "0", &key),
-        &["assertionMethod"],
-    )?;
+    add_key(&mut doc, method, &["assertionMethod"])?;
     Ok(doc)
 }
 pub fn key(did: &str, id: &str) -> Result<Value> {

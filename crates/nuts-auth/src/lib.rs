@@ -6,6 +6,7 @@ mod credential;
 mod jar;
 mod metadata;
 mod policy;
+mod sealed;
 mod service;
 #[cfg(test)]
 mod tests;

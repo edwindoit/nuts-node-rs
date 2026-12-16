@@ -54,7 +54,9 @@ rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
 p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", features = ["zeroize"] }
+libc = "0.2"
 signature = "2"
 pkcs8 = { version = "0.10", features = ["pem", "std"] }
 ssh-key = { version = "0.6", features = ["std", "ecdsa"] }

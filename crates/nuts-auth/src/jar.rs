@@ -64,7 +64,7 @@ impl Auth {
             .0
             .vcr
             .vdr
-            .key(entity_kid, "assertionMethod", Some(&signed.header))
+            .key(entity_kid, "assertionMethod", Some(signed.header()))
             .await?;
         let entity = signed.claims(&key)?;
         check_times(&entity, self.0.skew, true)?;
@@ -156,9 +156,7 @@ impl Auth {
             claims,
         };
         if !self
-            .0
-            .db
-            .claim("iam.jar", &request_id, &ro, now() + JAR_TTL)
+            .save_sealed("iam.jar", &request_id, &ro, now() + JAR_TTL)
             .await?
         {
             return Err(OAuth::server());
@@ -174,9 +172,7 @@ impl Auth {
         body: Value,
     ) -> OAuthResult<Response> {
         let mut ro = self
-            .0
-            .db
-            .take::<RequestObject>("iam.jar", id)
+            .take_sealed::<RequestObject>("iam.jar", id)
             .await?
             .ok_or_else(|| OAuth::invalid("request object not found"))?;
         if ro.claims["client_id"] != self.issuer(subject) {
@@ -288,7 +284,7 @@ impl Auth {
             .0
             .vcr
             .vdr
-            .key(kid, "assertionMethod", Some(&signed.header))
+            .key(kid, "assertionMethod", Some(signed.header()))
             .await
             .map_err(|_| request_error())?;
         let params = signed.claims(&key).map_err(|_| request_error())?;
@@ -325,7 +321,7 @@ impl Auth {
                 .ok_or_else(request_error)?;
             format!("{signer}#{jti}")
         } else {
-            digest(&raw)
+            digest(signed.signing_input())
         };
         self.0
             .db

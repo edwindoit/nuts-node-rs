@@ -93,8 +93,8 @@ impl Access {
             return Err(denied());
         }
         let signed = Compact::parse(token)?;
-        if signed.header.get("jwk").is_some()
-            || signed.header.get("x5c").is_some()
+        if signed.header().get("jwk").is_some()
+            || signed.header().get("x5c").is_some()
             || !matches!(
                 signed.alg()?,
                 "EdDSA" | "ES256" | "ES384" | "ES512" | "RS512" | "PS512"

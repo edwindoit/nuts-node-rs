@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{fs, io::AsyncWriteExt};
+use tokio::fs;
 use zeroize::Zeroizing;
 
 #[async_trait]
@@ -52,40 +52,76 @@ impl Filesystem {
 /// Create in the destination directory and publish with a no-replace link.
 /// Another node cannot observe a partial PEM or wrapping key.
 async fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let temp = path.with_file_name(format!(".{}.tmp", random_token()));
-    let mut opts = fs::OpenOptions::new();
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.create_new(true).write(true).open(&temp).await?;
-    let result = async {
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        fs::hard_link(&temp, path).await
-    }
-    .await;
-    fs::remove_file(temp).await?;
-    match result {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(Error::conflict("key already exists"))
+    use std::{fs, io::Write};
+    let path = path.to_owned();
+    let bytes = Zeroizing::new(bytes.to_vec());
+    // std::fs on the blocking pool avoids an extra, non-wiping I/O buffer.
+    tokio::task::spawn_blocking(move || {
+        let temp = path.with_file_name(format!(".{}.tmp", random_token()));
+        let mut opts = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        other => Ok(other?),
-    }
+        let mut file = opts.create_new(true).write(true).open(&temp)?;
+        let result = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::hard_link(&temp, &path)
+        })();
+        drop(file);
+        fs::remove_file(temp)?;
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(Error::conflict("key already exists"))
+            }
+            other => Ok(other?),
+        }
+    })
+    .await
+    .map_err(|_| Error::internal())?
 }
+
 async fn read_secret(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let meta = fs::symlink_metadata(path).await?;
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return Err(Error::invalid("invalid key file"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(Error::invalid(
-                "private key file permissions must be 0600 or stricter",
-            ));
+    use std::{fs, io::Read};
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-    }
-    Ok(Zeroizing::new(fs::read(path).await?))
+        #[cfg(not(unix))]
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::invalid("invalid key file"));
+        }
+        let mut file = opts.open(&path)?;
+        // Validate the opened object. A rename cannot swap it after this check.
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 {
+            return Err(Error::invalid("invalid key file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(Error::invalid(
+                    "private key file permissions must be 0600 or stricter",
+                ));
+            }
+        }
+        let mut data = Zeroizing::new(vec![0u8; meta.len() as usize]);
+        file.read_exact(&mut data)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(Error::invalid("key file changed while reading"));
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|_| Error::internal())?
 }
 #[async_trait]
 impl KeyBackend for Filesystem {
@@ -143,40 +179,49 @@ impl SqlBackend {
     }
 }
 
+/// Seal confidential bytes under a 256-bit random key. The context must
+/// identify the protocol and object that is allowed to open this record.
+pub fn seal(data: &[u8], secret: &[u8; 32], context: &str) -> Result<String> {
+    let mut iv = [0; 12];
+    OsRng.fill_bytes(&mut iv);
+    let mut sealed = Vec::with_capacity(data.len() + 28);
+    sealed.extend_from_slice(&iv);
+    let ciphertext = Aes256Gcm::new(secret.into())
+        .encrypt(
+            &Nonce::from(iv),
+            Payload {
+                msg: data,
+                aad: context.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::internal())?;
+    sealed.extend_from_slice(&ciphertext);
+    Ok(b64(sealed))
+}
+
+/// Authenticate ciphertext and context before exposing any plaintext.
+pub fn open_sealed(encoded: &str, secret: &[u8; 32], context: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let sealed = unb64(encoded)?;
+    let (iv, ct) = sealed.split_at_checked(12).ok_or_else(Error::internal)?;
+    let iv = <[u8; 12]>::try_from(iv).map_err(|_| Error::internal())?;
+    let clear = Aes256Gcm::new(secret.into())
+        .decrypt(
+            &Nonce::from(iv),
+            Payload {
+                msg: ct,
+                aad: context.as_bytes(),
+            },
+        )
+        .map_err(|_| Error::internal())?;
+    Ok(Zeroizing::new(clear))
+}
+
 impl PrivateKey {
-    /// Encrypt the PKCS#8 material with a fresh GCM nonce. Context binds
-    /// the ciphertext to its intended tenant or key reference.
     pub fn wrapped(&self, secret: &[u8; 32], context: &str) -> Result<String> {
-        let mut iv = [0; 12];
-        OsRng.fill_bytes(&mut iv);
-        let mut sealed = iv.to_vec();
-        let ct = Aes256Gcm::new(secret.into())
-            .encrypt(
-                &Nonce::from(iv),
-                Payload {
-                    msg: self.pkcs8()?.as_bytes(),
-                    aad: context.as_bytes(),
-                },
-            )
-            .map_err(|_| Error::internal())?;
-        sealed.extend_from_slice(&ct);
-        Ok(b64(sealed))
+        seal(self.pkcs8()?.as_bytes(), secret, context)
     }
     pub fn from_wrapped(encoded: &str, secret: &[u8; 32], context: &str) -> Result<Self> {
-        let sealed = unb64(encoded)?;
-        let (iv, ct) = sealed.split_at_checked(12).ok_or_else(Error::internal)?;
-        let clear = Zeroizing::new(
-            Aes256Gcm::new(secret.into())
-                .decrypt(
-                    &Nonce::from(<[u8; 12]>::try_from(iv).map_err(|_| Error::internal())?),
-                    Payload {
-                        msg: ct,
-                        aad: context.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::internal())?,
-        );
-        Self::from_pkcs8(&clear)
+        Self::from_pkcs8(&open_sealed(encoded, secret, context)?)
     }
 }
 #[async_trait]

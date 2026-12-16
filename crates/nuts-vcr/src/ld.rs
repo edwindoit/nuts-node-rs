@@ -200,10 +200,10 @@ impl Contexts {
             return Err(Error::invalid("issuer does not control proof key"));
         }
         let jws = Compact::parse(field(proof, "jws")?)?;
-        if jws.header["b64"] != false || jws.header.get("kid").is_some_and(|id| id != kid) {
+        if jws.header()["b64"] != false || jws.header().get("kid").is_some_and(|id| id != kid) {
             return Err(invalid());
         }
-        let key = vdr.key(kid, purpose, Some(&jws.header)).await?;
+        let key = vdr.key(kid, purpose, Some(jws.header())).await?;
         let mut unsigned = document.clone();
         unsigned
             .as_object_mut()

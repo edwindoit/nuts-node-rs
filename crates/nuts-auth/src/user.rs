@@ -1,5 +1,6 @@
 //! Browser entry and return path. The portal receives a session handle.
 //! Access tokens are never put on a redirect URL.
+use super::sealed::{Sealed, secret};
 use super::{
     Auth, OAuth, OAuthResult, TOKEN_TTL, access::Received, form_data, jar::query, string_param,
     use_dpop,
@@ -12,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use nuts_core::{Error, Result, digest, field, now, random_token, timestamp, unb64};
+use nuts_core::{Error, Result, digest, field, now, random_token, timestamp};
 use nuts_crypto::{Algorithm, PrivateKey, strict_json};
 use nuts_vcr::pe::Definition;
 use nuts_vdr::Signer;
@@ -52,7 +53,10 @@ pub(super) struct ClientState {
 }
 impl Drop for ClientState {
     fn drop(&mut self) {
-        self.verifier.zeroize()
+        self.verifier.zeroize();
+        if let Flow::User { session, .. } = &mut self.flow {
+            session.zeroize();
+        }
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -96,8 +100,10 @@ pub(super) fn app_callback(input: &str, strict: bool) -> Result<String> {
     }
     Ok(input.to_owned())
 }
-fn pending() -> Value {
-    json!({"access_token":"","token_type":""})
+#[derive(Serialize, Deserialize)]
+enum Outcome {
+    Pending,
+    Ready(Sealed),
 }
 pub(super) fn browser_enabled(auth: &Auth) -> OAuthResult<()> {
     if auth.0.enabled {
@@ -137,12 +143,10 @@ pub(super) async fn request(
     if !a
         .0
         .db
-        .claim(RESULTS, &session, &pending(), now() + TOKEN_TTL)
+        .claim(RESULTS, &session, &Outcome::Pending, now() + TOKEN_TTL)
         .await?
         || !a
-            .0
-            .db
-            .claim("iam.landing", &token, &landing, now() + 5)
+            .save_sealed("iam.landing", &token, &landing, now() + 5)
             .await?
     {
         return Err(Error::internal());
@@ -154,23 +158,22 @@ pub(super) async fn retrieve(
     Path(session): Path<String>,
 ) -> Result<Response> {
     let missing = || Error::missing("session not found").at("RetrieveAccessToken");
-    let result =
+    let outcome =
         a.0.db
-            .session::<Value>(RESULTS, &session)
+            .session::<Outcome>(RESULTS, &session)
             .await?
             .ok_or_else(missing)?;
-    if result["access_token"] != "" && !a.0.db.transition(RESULTS, &session, &result, None).await? {
-        return Err(missing());
-    }
+    let result = match &outcome {
+        Outcome::Pending => json!({"access_token":"","token_type":""}),
+        Outcome::Ready(sealed) => {
+            let value = sealed.open::<Value>(RESULTS, &session)?;
+            if !a.0.db.transition(RESULTS, &session, &outcome, None).await? {
+                return Err(missing());
+            }
+            value
+        }
+    };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
-}
-fn session_secret(cookie: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let raw = Zeroizing::new(unb64(cookie)?);
-    let key: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| Error::invalid("invalid session"))?;
-    Ok(Zeroizing::new(key))
 }
 fn wallet_signer(key: PrivateKey) -> Result<Signer> {
     let id = STANDARD_NO_PAD.encode(serde_json::to_vec(&key.public().jwk())?);
@@ -187,7 +190,7 @@ impl Auth {
     async fn provision(&self, landing: &Landing, did: &str, cookie: &str) -> Result<()> {
         let user = &landing.request["preauthorized_user"];
         let key = PrivateKey::generate(Algorithm::P256).await?;
-        let sealed_key = key.wrapped(&*session_secret(cookie)?, &landing.subject)?;
+        let sealed_key = key.wrapped(&*secret(cookie)?, &landing.subject)?;
         let wallet = wallet_signer(key)?;
         let issuer = self.0.vcr.vdr.signer(did).await?;
         let expiry = now() + USER_TTL;
@@ -202,9 +205,7 @@ impl Auth {
             credential: credential.raw,
         };
         if !self
-            .0
-            .db
-            .claim("iam.wallet", cookie, &session, expiry)
+            .save_sealed("iam.wallet", cookie, &session, expiry)
             .await?
         {
             return Err(Error::internal());
@@ -234,8 +235,10 @@ impl Auth {
         let wallet = self
             .0
             .db
-            .session::<Wallet>("iam.wallet", cookie)
+            .session::<Sealed>("iam.wallet", cookie)
             .await?
+            .map(|w| w.open::<Wallet>("iam.wallet", cookie))
+            .transpose()?
             .filter(|w| w.subject == subject)
             .ok_or_else(missing)?;
         Ok((Zeroizing::new(cookie.into()), wallet))
@@ -250,7 +253,7 @@ impl Auth {
     ) -> Result<(Value, Value)> {
         let user = wallet_signer(PrivateKey::from_wrapped(
             &wallet.sealed_key,
-            &*session_secret(cookie)?,
+            &*secret(cookie)?,
             &wallet.subject,
         )?)?;
         let cred = self
@@ -272,9 +275,7 @@ impl Auth {
     pub(super) async fn client_state(&self, client: &ClientState) -> Result<String> {
         let state = random_token();
         if !self
-            .0
-            .db
-            .claim("iam.client", &state, client, now() + FLOW_TTL)
+            .save_sealed("iam.client", &state, client, now() + FLOW_TTL)
             .await?
         {
             return Err(Error::internal());
@@ -290,11 +291,10 @@ pub(super) async fn landing(
     browser_enabled(&a)?;
     let params = form_data(raw.as_deref().unwrap_or_default().as_bytes())?;
     let token = params["token"].as_str().unwrap_or("");
-    let Some(landing) =
-        a.0.db
-            .take::<Landing>("iam.landing", token)
-            .await?
-            .filter(|l| l.subject == subject)
+    let Some(landing) = a
+        .take_sealed::<Landing>("iam.landing", token)
+        .await?
+        .filter(|l| l.subject == subject)
     else {
         return Ok(StatusCode::FORBIDDEN.into_response());
     };
@@ -356,10 +356,11 @@ impl Auth {
                     .as_object_mut()
                     .ok_or_else(Error::internal)?
                     .remove("expires_at");
+                let outcome = Outcome::Ready(Sealed::new(RESULTS, session, &result)?);
                 if !self
                     .0
                     .db
-                    .transition(RESULTS, session, &pending(), Some(&result))
+                    .transition(RESULTS, session, &Outcome::Pending, Some(&outcome))
                     .await?
                 {
                     return Err(Error::invalid("unknown token session"));
@@ -384,12 +385,11 @@ pub(super) async fn callback(
     browser_enabled(&a)?;
     let params = form_data(raw.as_deref().unwrap_or_default().as_bytes())?;
     let state = field(&params, "state").map_err(|_| OAuth::invalid("missing state parameter"))?;
-    let client =
-        a.0.db
-            .take::<ClientState>("iam.client", state)
-            .await?
-            .filter(|s| s.subject == subject)
-            .ok_or_else(|| OAuth::invalid("invalid or expired state"))?;
+    let client = a
+        .take_sealed::<ClientState>("iam.client", state)
+        .await?
+        .filter(|s| s.subject == subject)
+        .ok_or_else(|| OAuth::invalid("invalid or expired state"))?;
     if client.did != a.subject(&subject).await? {
         return Err(OAuth::invalid("invalid session subject"));
     }

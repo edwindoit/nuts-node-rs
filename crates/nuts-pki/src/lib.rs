@@ -53,12 +53,21 @@ pub fn x5c(header: &Value) -> Result<Vec<Vec<u8>>> {
         .and_then(Value::as_array)
         .filter(|c| (2..=10).contains(&c.len()))
         .ok_or_else(|| Error::invalid("missing or invalid x5c chain"))?;
-    list.iter()
+    let chain = list
+        .iter()
         .map(|cert| {
             let s = cert.as_str().filter(|s| s.len() <= 32768).ok_or_else(bad)?;
             STANDARD.decode(s).map_err(|_| bad())
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(thumbprint) = header.get("x5t#S256")
+        && thumbprint
+            .as_str()
+            .is_none_or(|s| !nuts_core::secret_eq(s, &nuts_core::digest(&chain[0])))
+    {
+        return Err(bad());
+    }
+    Ok(chain)
 }
 
 impl Pki {

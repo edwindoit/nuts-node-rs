@@ -172,7 +172,7 @@ impl Vcr {
                 let kid = jws.kid()?;
                 let key = self
                     .vdr
-                    .key(kid, "assertionMethod", Some(&jws.header))
+                    .key(kid, "assertionMethod", Some(jws.header()))
                     .await?;
                 let claims = jws.claims(&key)?;
                 let signer = kid.split_once('#').ok_or_else(invalid)?.0;

@@ -46,6 +46,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -60,6 +61,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2314,11 +2316,14 @@ dependencies = [
 name = "nuts-crypto"
 version = "6.2.23"
 dependencies = [
+ "aes",
  "aes-gcm",
  "aes-kw",
  "async-trait",
  "aws-lc-rs",
+ "base64 0.22.1",
  "ed25519-dalek",
+ "libc",
  "moka",
  "nuts-core",
  "nuts-storage",

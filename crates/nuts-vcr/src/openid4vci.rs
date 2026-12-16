@@ -383,12 +383,12 @@ impl Vcr {
         }
         let jws = Compact::parse(field(proof, "jwt")?)?;
         let kid = jws.kid()?;
-        if jws.header["typ"] != PROOF || kid.split_once('#').map(|x| x.0) != Some(holder) {
+        if jws.header()["typ"] != PROOF || kid.split_once('#').map(|x| x.0) != Some(holder) {
             return Err(invalid());
         }
         let key = self
             .vdr
-            .key(kid, "assertionMethod", Some(&jws.header))
+            .key(kid, "assertionMethod", Some(jws.header()))
             .await?;
         let claims = jws.claims(&key)?;
         check_times(&claims, 5, false)?;

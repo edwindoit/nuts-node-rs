@@ -287,6 +287,34 @@ mod tests {
         );
         assert!(db.take::<String>("code", &key).await.unwrap().is_some());
         assert!(db.take::<String>("code", &key).await.unwrap().is_none());
+        assert!(db.claim("transition", &key, &1, now() + 60).await.unwrap());
+        let mut changes = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let store = db.clone();
+            let id = key.clone();
+            changes.spawn(async move {
+                store
+                    .transition("transition", &id, &1, Some(&2))
+                    .await
+                    .unwrap()
+            });
+        }
+        let mut winners = 0;
+        while let Some(won) = changes.join_next().await {
+            winners += usize::from(won.unwrap());
+        }
+        assert_eq!(winners, 1);
+        assert_eq!(db.take::<i32>("transition", &key).await.unwrap(), Some(2));
+        assert!(db.claim("expired", &key, &1, now() + 60).await.unwrap());
+        sqlx::query("UPDATE nuts_session SET expires_at=0 WHERE namespace='expired' AND name=$1")
+            .bind(digest(&key))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db.session::<i32>("expired", &key).await.unwrap().is_none());
+        assert!(!db.transition("expired", &key, &1, None).await.unwrap());
+        assert!(db.take::<i32>("expired", &key).await.unwrap().is_none());
+        assert!(db.prune().await.unwrap() >= 1);
         let mut tx = db.begin().await.unwrap();
         sqlx::query("INSERT INTO nuts_kv(namespace,name,payload) VALUES('rollback',$1,'1')")
             .bind(&key)

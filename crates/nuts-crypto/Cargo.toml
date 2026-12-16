@@ -25,6 +25,10 @@ p256.workspace = true
 p384.workspace = true
 pkcs8.workspace = true
 aes-gcm.workspace = true
+# Enable key schedule erasure for both GCM and AES-KW.
+aes.workspace = true
+base64.workspace = true
+libc.workspace = true
 signature.workspace = true
 zeroize.workspace = true
 serde.workspace = true

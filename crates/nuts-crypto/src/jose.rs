@@ -1,4 +1,5 @@
 use crate::{PrivateKey, PublicKey};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use nuts_core::{BODY_LIMIT, Error, Result, b64, field, now, unb64, values};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
@@ -97,8 +98,8 @@ pub fn audience(claims: &Value, expected: &str) -> bool {
             .any(|a| a.as_str() == Some(expected))
 }
 
-fn validate_header(header: &Value, detached: bool) -> Result<()> {
-    field(header, "alg")?;
+fn validate_header(header: &Value, detached: bool) -> Result<Option<PublicKey>> {
+    let alg = field(header, "alg")?;
     if header["alg"] == "none" || header.get("jku").is_some() || header.get("x5u").is_some() {
         return Err(Error::invalid("unsafe JOSE header"));
     }
@@ -108,15 +109,27 @@ fn validate_header(header: &Value, detached: bool) -> Result<()> {
             return Err(Error::invalid("unsupported critical header"));
         }
     }
-    if let Some(jwk) = header.get("jwk") {
-        PublicKey::from_jwk(jwk)?;
+    header
+        .get("jwk")
+        .map(|jwk| PublicKey::verification_jwk(jwk, Some(alg)))
+        .transpose()
+}
+
+fn decode_json(encoded: &str) -> Result<Value> {
+    if encoded.len() > 1364 {
+        return strict_json(&unb64(encoded)?);
     }
-    Ok(())
+    let mut buffer = [0; 1024];
+    let len = URL_SAFE_NO_PAD
+        .decode_slice(encoded, &mut buffer)
+        .map_err(|_| Error::invalid("invalid base64url"))?;
+    strict_json(&buffer[..len])
 }
 
 /// The signature covers the original encoded input, without reserialization.
 pub struct Compact<'a> {
-    pub header: Value,
+    header: Value,
+    embedded: Option<PublicKey>,
     input: &'a str,
     encoded: &'a str,
     sig: &'a str,
@@ -132,14 +145,29 @@ impl<'a> Compact<'a> {
         if sig.is_empty() || sig.len() > 1400 || h.len() > 65536 || encoded.contains('.') {
             return Err(malformed());
         }
-        let header = strict_json(&unb64(h)?)?;
-        validate_header(&header, encoded.is_empty())?;
+        let header = decode_json(h)?;
+        let embedded = validate_header(&header, encoded.is_empty())?;
         Ok(Self {
             header,
+            embedded,
             input,
             encoded,
             sig,
         })
+    }
+    /// The immutable protected header is untrusted until signature verification.
+    pub fn header(&self) -> &Value {
+        &self.header
+    }
+    pub(crate) fn embedded_key(&self) -> Result<&PublicKey> {
+        self.embedded
+            .as_ref()
+            .ok_or_else(|| Error::invalid("missing JWK"))
+    }
+    /// Excludes signature bytes so re-encoding a valid ECDSA signature cannot
+    /// create a second replay identity for the same signed input.
+    pub fn signing_input(&self) -> &'a str {
+        self.input
     }
     pub fn kid(&self) -> Result<&str> {
         field(&self.header, "kid")
@@ -147,16 +175,33 @@ impl<'a> Compact<'a> {
     pub fn alg(&self) -> Result<&str> {
         field(&self.header, "alg")
     }
-    pub fn verify(&self, key: &PublicKey) -> Result<Vec<u8>> {
+    fn verify_input(&self, key: &PublicKey, input: &[u8]) -> Result<()> {
+        if self
+            .embedded
+            .as_ref()
+            .is_some_and(|declared| declared != key)
+        {
+            return Err(Error::invalid("protected JWK mismatch"));
+        }
+        let mut signature = [0u8; 1024];
+        let len = URL_SAFE_NO_PAD
+            .decode_slice(self.sig, &mut signature)
+            .map_err(|_| Error::invalid("invalid JWS signature"))?;
+        key.verify(self.alg()?, input, &signature[..len])
+    }
+    fn verify_attached(&self, key: &PublicKey) -> Result<()> {
         if self.header["b64"] == false {
             return Err(Error::invalid("detached payload required"));
         }
-        key.verify(self.alg()?, self.input.as_bytes(), &unb64(self.sig)?)?;
+        self.verify_input(key, self.input.as_bytes())
+    }
+    pub fn verify(&self, key: &PublicKey) -> Result<Vec<u8>> {
+        self.verify_attached(key)?;
         unb64(self.encoded)
     }
     pub fn claims(&self, key: &PublicKey) -> Result<Value> {
-        let data = self.verify(key)?;
-        let value = strict_json(&data)?;
+        self.verify_attached(key)?;
+        let value = decode_json(self.encoded)?;
         if !value.is_object() {
             return Err(Error::invalid("invalid claims"));
         }
@@ -168,7 +213,7 @@ impl<'a> Compact<'a> {
         }
         let mut input = self.input.as_bytes().to_vec();
         append_payload(&mut input, payload, self.header["b64"] == false);
-        key.verify(self.alg()?, &input, &unb64(self.sig)?)
+        self.verify_input(key, &input)
     }
 }
 fn append_payload(buf: &mut Vec<u8>, payload: &[u8], raw: bool) {
@@ -191,9 +236,8 @@ impl PrivateKey {
             return Err(Error::invalid("expected JOSE header"));
         }
         header["alg"] = self.algorithm().name().into();
-        validate_header(&header, detached)?;
-        if let Some(jwk) = header.get("jwk") {
-            if PublicKey::from_jwk(jwk)?.thumbprint() != self.public().thumbprint() {
+        if let Some(key) = validate_header(&header, detached)? {
+            if key != self.public() {
                 return Err(Error::invalid("header JWK mismatch"));
             }
             if let Some(map) = header.as_object_mut() {

@@ -199,6 +199,11 @@ mod tests {
         let reference = format!("0:sha256:{fp}::subject:O:A%20B::san:dns:node.test");
         let resolve = async |id: &str| document(&format!("did:x509:{id}"), id, &signed, &pki).await;
         assert!(resolve(&reference).await.is_ok());
+        let mut pinned = signed.clone();
+        pinned["x5t#S256"] = nuts_core::digest(leaf.der()).into();
+        assert!(x5c(&pinned).is_ok());
+        pinned["x5t#S256"] = fp.clone().into();
+        assert!(x5c(&pinned).is_err());
         assert!(
             resolve(&reference.replace("node.test", "wrong.test"))
                 .await

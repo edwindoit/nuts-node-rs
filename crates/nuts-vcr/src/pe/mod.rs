@@ -74,26 +74,38 @@ impl Definition {
         if id.len() > 512 || !doc["input_descriptors"].is_array() || doc.get("frame").is_some() {
             return Err(invalid());
         }
-        let descriptors = list(doc, "input_descriptors", 64)?
+        // Check the whole document *before* allocating any regex automata.
+        // Applying only per-descriptor limits would allow thousands of
+        // individually valid patterns to be compiled for one request.
+        let inputs = list(doc, "input_descriptors", 64)?;
+        let mut fields = 0usize;
+        let mut paths = 0usize;
+        let mut patterns = 0usize;
+        for descriptor in inputs {
+            for f in list(&descriptor["constraints"], "fields", 64)? {
+                fields += 1;
+                paths += list(f, "path", 16)?.len();
+                patterns += usize::from(f["filter"].get("pattern").is_some());
+                if fields > 256 || paths > 512 || patterns > 32 {
+                    return Err(invalid());
+                }
+            }
+        }
+        let descriptors = inputs
             .iter()
             .map(Descriptor::parse)
             .collect::<Result<Vec<_>>>()?;
         let mut ids = HashSet::new();
         let mut names = HashSet::new();
-        let mut path_count = 0;
         for d in &descriptors {
             if !ids.insert(&d.id) {
                 return Err(invalid());
             }
-            path_count += d.fields.len();
             for name in d.fields.iter().filter_map(|f| f.id.as_ref()) {
                 if !names.insert(name) {
                     return Err(Error::invalid("ambiguous constraint field ID"));
                 }
             }
-        }
-        if path_count > 256 {
-            return Err(invalid());
         }
         let mut budget = 128;
         let requirements = list(doc, "submission_requirements", 64)?

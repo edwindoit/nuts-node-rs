@@ -1,4 +1,4 @@
-use super::{Descriptor, invalid};
+use super::{Descriptor, invalid, only};
 use nuts_core::{Result, field};
 use serde_json::Value;
 
@@ -20,6 +20,19 @@ impl Requirement {
         depth: u8,
         budget: &mut usize,
     ) -> Result<Self> {
+        only(
+            v,
+            &[
+                "name",
+                "purpose",
+                "rule",
+                "count",
+                "min",
+                "max",
+                "from",
+                "from_nested",
+            ],
+        )?;
         *budget = budget.checked_sub(1).ok_or_else(invalid)?;
         if depth > 8 {
             return Err(invalid());
