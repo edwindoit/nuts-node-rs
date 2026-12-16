@@ -213,19 +213,33 @@ async fn encrypt_jwe(State(vdr): State<Vdr>, JsonBody(mut body): JsonBody) -> Re
     if !header.is_object() || header.get("kid").is_some() {
         return Err(Error::invalid("missing headers or forbidden kid"));
     }
-    let payload = STANDARD
-        .decode(field(&body, "payload")?)
-        .map_err(|_| Error::invalid("invalid payload"))?;
+    let payload = zeroize::Zeroizing::new(
+        STANDARD
+            .decode(field(&body, "payload")?)
+            .map_err(|_| Error::invalid("invalid payload"))?,
+    );
     let recipient = field(&body, "receiver")?;
     let kid = if recipient.contains('#') {
         recipient.to_owned()
     } else {
-        let r = vdr.resolve(recipient, None).await?;
-        values(&r.document["keyAgreement"])
+        let r = vdr
+            .resolve(recipient, None)
+            .await
+            .map_err(|_| Error::invalid("invalid receiver"))?;
+        let reference = values(&r.document["keyAgreement"])
             .first()
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::invalid("key agreement method not found"))?
-            .to_owned()
+            .and_then(|v| v.as_str().or_else(|| v["id"].as_str()))
+            .ok_or_else(|| Error::invalid("key agreement method not found"))?;
+        if reference.starts_with('#') {
+            format!("{recipient}{reference}")
+        } else if reference
+            .split_once('#')
+            .is_some_and(|(controller, _)| controller == recipient)
+        {
+            reference.to_owned()
+        } else {
+            return Err(Error::invalid("foreign key agreement method"));
+        }
     };
     let key = vdr
         .key(&kid, "keyAgreement", None)

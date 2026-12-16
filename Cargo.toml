@@ -75,7 +75,6 @@ opentelemetry_sdk = { version = "0.31", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "trace", "reqwest-client", "reqwest-rustls-webpki-roots"] }
 tracing-opentelemetry = "0.32"
 aws-lc-rs = "1.20"
-aes-kw = { version = "0.2.1", features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 webpki-roots = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

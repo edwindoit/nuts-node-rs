@@ -21,6 +21,7 @@ fi
 if [ -x "${ORACLE:-/tmp/nuts-tools/nuts}" ]; then
     python3 scripts/matrix.py --check
     python3 scripts/contracts.py
+    python3 scripts/crypto.py
     python3 scripts/ops.py
 fi
 if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then

@@ -308,12 +308,12 @@ impl KeyStore {
             .fetch_optional(self.db.pool())
             .await?
             .ok_or_else(|| Error::invalid("private key not found"))?;
-        if let Some(key) = self.cache.get(&name).await {
-            return Ok(key);
-        }
-        let key = Arc::new(self.backend.load(&name).await?);
-        self.cache.insert(name, key.clone()).await;
-        Ok(key)
+        self.cache
+            .try_get_with_by_ref(&name, async {
+                self.backend.load(&name).await.map(Arc::new)
+            })
+            .await
+            .map_err(|e| (*e).clone())
     }
 }
 

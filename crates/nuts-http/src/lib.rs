@@ -15,7 +15,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monitor::Monitor;
 use nuts_core::{BODY_LIMIT, Config, Error, JsonBody, Result, field};
-use nuts_crypto::{KeyStore, decrypt, jwe_header};
+use nuts_crypto::{EncryptedMessage, KeyStore};
 use nuts_pki::Pki;
 use nuts_storage::Store;
 use opentelemetry::{global, propagation::Extractor};
@@ -176,11 +176,53 @@ fn crypto(keys: KeyStore) -> Router {
         .route("/internal/crypto/v1/decrypt_jwe", post(decrypt_jwe))
         .with_state(keys)
 }
-async fn sign_jwt(State(keys): State<KeyStore>, JsonBody(body): JsonBody) -> Result<String> {
-    let kid = field(&body, "kid")?;
-    if !body["claims"].as_object().is_some_and(|o| !o.is_empty()) {
-        return Err(Error::invalid("missing claims").at("SignJwt"));
+/// Match the registered claim conversion in crypto/jwx.go. The generic
+/// signer used for custom protocol payloads preserves their wire format.
+fn normalize_claims(claims: &mut Value) -> Result<()> {
+    let bad = || Error::invalid("invalid JWT claim").at("SignJwt");
+    let map = claims
+        .as_object_mut()
+        .filter(|o| !o.is_empty())
+        .ok_or_else(|| Error::invalid("missing claims").at("SignJwt"))?;
+    for name in ["iss", "sub", "jti"] {
+        if map.get(name).is_some_and(|v| !v.is_string()) {
+            return Err(bad());
+        }
     }
+    if let Some(aud) = map.get_mut("aud") {
+        if aud.is_string() {
+            *aud = Value::Array(vec![aud.take()]);
+        } else if !aud
+            .as_array()
+            .is_some_and(|v| v.iter().all(Value::is_string))
+        {
+            return Err(bad());
+        }
+    }
+    for name in ["iat", "exp", "nbf"] {
+        if let Some(v) = map.get_mut(name) {
+            let time = match v {
+                Value::Number(_) if v.is_i64() => continue,
+                Value::Number(_) => v.as_f64(),
+                Value::String(s) => s
+                    .parse::<f64>()
+                    .ok()
+                    .or_else(|| nuts_core::parse_time(s).ok().map(|n| n as f64)),
+                _ => None,
+            }
+            .filter(|n| n.is_finite() && *n >= i64::MIN as f64 && *n < i64::MAX as f64)
+            .ok_or_else(bad)?;
+            *v = (time.floor() as i64).into();
+        }
+    }
+    Ok(())
+}
+async fn sign_jwt(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) -> Result<String> {
+    let claims = body
+        .get_mut("claims")
+        .ok_or_else(|| Error::invalid("missing claims").at("SignJwt"))?;
+    normalize_claims(claims)?;
+    let kid = field(&body, "kid")?;
     keys.get(kid).await?.jwt(kid, &body["claims"])
 }
 async fn sign_jws(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) -> Result<String> {
@@ -197,18 +239,31 @@ async fn sign_jws(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) ->
                 .ok_or_else(|| Error::invalid("missing payload"))?,
         )
         .map_err(|_| Error::invalid("invalid payload"))?;
-    keys.get(kid)
-        .await?
-        .jws(headers, &payload, body["detached"] == true)
+    let detached = match body.get("detached") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        _ => return Err(Error::invalid("detached must be a boolean").at("SignJws")),
+    };
+    keys.get(kid).await?.jws(headers, &payload, detached)
 }
 async fn decrypt_jwe(
     State(keys): State<KeyStore>,
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>> {
     let message = field(&body, "message")?;
-    let header = jwe_header(message)?;
-    let key = keys.get(field(&header, "kid")?).await?;
-    let (headers, plaintext) = decrypt(&key, message)?;
+    let message = EncryptedMessage::parse(message)?;
+    let key = keys.get(message.kid()?).await?;
+    let (mut headers, plaintext) = message.decrypt(&key)?;
+    // jwx returns agreement party information as byte arrays. Go's JSON
+    // encoder represents these with padded base64 in the API response.
+    for name in ["apu", "apv"] {
+        if let Some(value) = headers.get_mut(name) {
+            let encoded = value
+                .as_str()
+                .ok_or_else(|| Error::invalid("invalid agreement info"))?;
+            *value = STANDARD.encode(nuts_core::unb64(encoded)?).into();
+        }
+    }
     Ok(Json(
         json!({"headers":headers,"body":STANDARD.encode(plaintext.as_slice())}),
     ))

@@ -14,7 +14,7 @@ pub const IAM_ALGORITHMS: [&str; 7] = [
 
 pub use dpop::{Dpop, ProofTarget};
 pub use jose::{Compact, audience, check_times};
-pub use jwe::{decrypt, encrypt, jwe_header};
+pub use jwe::{EncryptedMessage, decrypt, encrypt, jwe_header};
 pub use key::{Algorithm, PrivateKey, PublicKey};
 pub use nuts_core::strict_json;
 pub use store::{Filesystem, KeyBackend, KeyStore, SqlBackend, open_sealed, seal};

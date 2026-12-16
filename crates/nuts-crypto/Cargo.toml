@@ -13,7 +13,7 @@ workspace = true
 p521.workspace = true
 moka.workspace = true
 aws-lc-rs.workspace = true
-aes-kw.workspace = true
+subtle.workspace = true
 sqlx.workspace = true
 nuts-core.workspace = true
 nuts-storage.workspace = true
@@ -25,7 +25,7 @@ p256.workspace = true
 p384.workspace = true
 pkcs8.workspace = true
 aes-gcm.workspace = true
-# Enable key schedule erasure for both GCM and AES-KW.
+# Enable key schedule erasure for all GCM key sizes.
 aes.workspace = true
 base64.workspace = true
 libc.workspace = true
