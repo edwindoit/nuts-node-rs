@@ -16,6 +16,15 @@ unsafe_code = "forbid"
 lto = "thin"
 strip = "debuginfo"
 
+# Opt in explicitly. The standard release remains portable and can unwind.
+[profile.turbo]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
 [profile.dev]
 debug = 1
 
