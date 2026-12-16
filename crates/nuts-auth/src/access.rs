@@ -22,6 +22,17 @@ pub(super) struct Token {
     extended: Bytes,
 }
 impl Token {
+    fn new(expires: i64, standard: String, extended: String) -> Self {
+        // The encoder reserves enough space to escape every character in a
+        // presentation. Retain only the bytes charged to the cache weight.
+        let body = |s: String| Bytes::from(s.into_bytes().into_boxed_slice());
+        Self {
+            expires,
+            standard: body(standard),
+            extended: body(extended),
+        }
+    }
+
     pub fn weight(&self) -> u32 {
         (self.standard.len() + self.extended.len() + 256)
             .try_into()
@@ -116,14 +127,9 @@ impl Auth {
         {
             return Err(Error::internal());
         }
-        self.0.issued.insert(
-            sha256(token),
-            Arc::new(Token {
-                expires,
-                standard: ordinary.into(),
-                extended: full.into(),
-            }),
-        );
+        self.0
+            .issued
+            .insert(sha256(token), Arc::new(Token::new(expires, ordinary, full)));
         Ok(response)
     }
     /// RFC 7662 response for a protected internal caller. Cache hits hash the
@@ -146,11 +152,7 @@ impl Auth {
                 return Ok(inactive);
             };
             let (expires, regular, full): (i64, String, String) = record.open(ISSUED, token)?;
-            let t = Arc::new(Token {
-                expires,
-                standard: regular.into(),
-                extended: full.into(),
-            });
+            let t = Arc::new(Token::new(expires, regular, full));
             self.0.issued.insert(hash, t.clone());
             t
         };
@@ -187,6 +189,16 @@ impl Auth {
         .map_err(|_| invalid())?;
         Ok(Some(jkt))
     }
+}
+
+#[test]
+fn cached_bodies_drop_encoder_spare_capacity() {
+    let mut extended = String::with_capacity(65_536);
+    extended.push_str(r#"{"vps":["example"]}"#);
+    let token = Token::new(1, "{}".into(), extended);
+    let bytes = Vec::<u8>::from(token.extended);
+    assert_eq!(bytes, br#"{"vps":["example"]}"#);
+    assert_eq!(bytes.capacity(), bytes.len());
 }
 async fn answer(a: Auth, headers: HeaderMap, body: Bytes, extended: bool) -> Result<Response> {
     if headers
