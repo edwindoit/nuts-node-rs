@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! SQL persistence for a fresh SQLite or PostgreSQL installation.
 //! Both drivers use the same schema and atomic compare-and-set operations.
+mod claims;
 mod sqlite;
 use nuts_core::{Config, Error, Result, digest, now};
 use serde::{Serialize, de::DeserializeOwned};
@@ -26,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
 pub struct Store {
     pool: AnyPool,
     writer: Option<AnyPool>,
+    claims: Option<claims::ClaimQueue>,
     sqlite: bool,
 }
 
@@ -109,6 +111,7 @@ impl Store {
             .connect_with(opts)
             .await?;
         let this = Self {
+            claims: writer.as_ref().map(claims::ClaimQueue::start),
             pool,
             writer,
             sqlite,
@@ -224,45 +227,6 @@ impl Store {
                 .rows_affected()
                 > 0,
         )
-    }
-    /// Insert only when the old record is absent or expired. This is the
-    /// linearization point for nonce, DPoP and JWT replay protection.
-    pub async fn claim<T: Serialize + ?Sized>(
-        &self,
-        space: &str,
-        key: &str,
-        value: &T,
-        expires: i64,
-    ) -> Result<bool> {
-        if key.is_empty() || expires <= now() {
-            return Err(Error::invalid("invalid session or expiry"));
-        }
-        let name = digest(key);
-        let payload = serde_json::to_string(value)?;
-        // Do not sample the clock before waiting in the writer queue.
-        let mut writer = self.write_pool().acquire().await?;
-        let current = now();
-        if expires <= current {
-            return Err(Error::invalid("expired session"));
-        }
-        let result = sqlx::query(
-            "INSERT INTO nuts_session(namespace,name,payload,expires_at) VALUES($1,$2,$3,$4)
-             ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
-             WHERE nuts_session.expires_at<=$5",
-        )
-        .bind(space)
-        .bind(name)
-        .bind(payload)
-        .bind(expires)
-        .bind(current)
-        .execute(&mut *writer)
-        .instrument(self.sql_span("INSERT"))
-        .await?;
-        // Cross-process contention can also delay a write after checkout.
-        if expires <= now() {
-            return Err(Error::invalid("expired session"));
-        }
-        Ok(result.rows_affected() == 1)
     }
     pub async fn once(&self, space: &str, key: &str, expires: i64) -> Result<()> {
         if !self.claim(space, key, &(), expires).await? {
