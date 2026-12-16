@@ -234,15 +234,34 @@ impl Store {
         value: &T,
         expires: i64,
     ) -> Result<bool> {
-        let current = now();
-        if key.is_empty() || expires <= current {
+        if key.is_empty() || expires <= now() {
             return Err(Error::invalid("invalid session or expiry"));
         }
-        let result=sqlx::query("INSERT INTO nuts_session(namespace,name,payload,expires_at) VALUES($1,$2,$3,$4)
-              ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
-              WHERE nuts_session.expires_at<=$5")
-              .bind(space).bind(digest(key)).bind(serde_json::to_string(value)?).bind(expires).bind(current)
-              .execute(self.write_pool()).instrument(self.sql_span("INSERT")).await?;
+        let name = digest(key);
+        let payload = serde_json::to_string(value)?;
+        // Do not sample the clock before waiting in the writer queue.
+        let mut writer = self.write_pool().acquire().await?;
+        let current = now();
+        if expires <= current {
+            return Err(Error::invalid("expired session"));
+        }
+        let result = sqlx::query(
+            "INSERT INTO nuts_session(namespace,name,payload,expires_at) VALUES($1,$2,$3,$4)
+             ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
+             WHERE nuts_session.expires_at<=$5",
+        )
+        .bind(space)
+        .bind(name)
+        .bind(payload)
+        .bind(expires)
+        .bind(current)
+        .execute(&mut *writer)
+        .instrument(self.sql_span("INSERT"))
+        .await?;
+        // Cross-process contention can also delay a write after checkout.
+        if expires <= now() {
+            return Err(Error::invalid("expired session"));
+        }
         Ok(result.rows_affected() == 1)
     }
     pub async fn once(&self, space: &str, key: &str, expires: i64) -> Result<()> {
@@ -252,8 +271,8 @@ impl Store {
         Ok(())
     }
     pub async fn session<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT payload FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3",
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT payload,expires_at FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3",
         )
         .bind(space)
         .bind(digest(key))
@@ -261,13 +280,21 @@ impl Store {
         .fetch_optional(&self.pool)
         .instrument(self.sql_span("SELECT"))
         .await?;
-        decode(row)
+        decode_live(row)
     }
     /// Only one consumer can receive an unexpired authorization code.
     pub async fn take<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
-        let row:Option<String>=sqlx::query_scalar("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3 RETURNING payload")
-            .bind(space).bind(digest(key)).bind(now()).fetch_optional(self.write_pool()).instrument(self.sql_span("DELETE")).await?;
-        decode(row)
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3
+             RETURNING payload,expires_at",
+        )
+        .bind(space)
+        .bind(digest(key))
+        .bind(now())
+        .fetch_optional(self.write_pool())
+        .instrument(self.sql_span("DELETE"))
+        .await?;
+        decode_live(row)
     }
     /// Atomically advance a live single-use protocol session. A competing
     /// request cannot consume a challenge after it has been rotated.
@@ -280,14 +307,31 @@ impl Store {
     ) -> Result<bool> {
         let name = digest(key);
         let previous = serde_json::to_string(old)?;
-        let result = if let Some(value) = next {
-            sqlx::query("UPDATE nuts_session SET payload=$1 WHERE namespace=$2 AND name=$3 AND payload=$4 AND expires_at>$5")
-                .bind(serde_json::to_string(value)?).bind(space).bind(name).bind(previous).bind(now()).execute(self.write_pool()).await?
+        let expires: Option<i64> = if let Some(value) = next {
+            sqlx::query_scalar(
+                "UPDATE nuts_session SET payload=$1
+                 WHERE namespace=$2 AND name=$3 AND payload=$4 AND expires_at>$5 RETURNING expires_at",
+            )
+            .bind(serde_json::to_string(value)?)
+            .bind(space)
+            .bind(name)
+            .bind(previous)
+            .bind(now())
+            .fetch_optional(self.write_pool())
+            .await?
         } else {
-            sqlx::query("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND payload=$3 AND expires_at>$4")
-                .bind(space).bind(name).bind(previous).bind(now()).execute(self.write_pool()).await?
+            sqlx::query_scalar(
+                "DELETE FROM nuts_session
+                 WHERE namespace=$1 AND name=$2 AND payload=$3 AND expires_at>$4 RETURNING expires_at",
+            )
+            .bind(space)
+            .bind(name)
+            .bind(previous)
+            .bind(now())
+            .fetch_optional(self.write_pool())
+            .await?
         };
-        Ok(result.rows_affected() == 1)
+        Ok(expires.is_some_and(|t| t > now()))
     }
     /// Exchange a live, expected session for a new single-use handle in
     /// one statement. A lost race cannot leave an extra grant behind and
@@ -298,30 +342,37 @@ impl Store {
         new: (&str, &str, &T),
         expires: i64,
     ) -> Result<bool> {
-        let current = now();
         if old.1.is_empty()
             || new.1.is_empty()
-            || expires <= current
+            || expires <= now()
             || (old.0 == new.0 && nuts_core::secret_eq(old.1, new.1))
         {
             return Err(Error::invalid("invalid session rotation"));
         }
-        let result = sqlx::query(
-            "UPDATE nuts_session SET namespace=$1,name=$2,payload=$3,expires_at=$4
-             WHERE namespace=$5 AND name=$6 AND payload=$7 AND expires_at>$8",
-        )
-        .bind(new.0)
-        .bind(digest(new.1))
-        .bind(serde_json::to_string(new.2)?)
-        .bind(expires)
-        .bind(old.0)
-        .bind(digest(old.1))
-        .bind(serde_json::to_string(old.2)?)
-        .bind(current)
-        .execute(self.write_pool())
-        .instrument(self.sql_span("UPDATE"))
-        .await?;
-        Ok(result.rows_affected() == 1)
+        // Rotation replaces expires_at, so RETURNING cannot check the old
+        // deadline. Require both the node and the database clocks to permit
+        // the grant at the time of the compare-and-set.
+        const SQLITE: &str = "UPDATE nuts_session SET namespace=$1,name=$2,payload=$3,expires_at=$4
+             WHERE namespace=$5 AND name=$6 AND payload=$7 AND expires_at>$8
+               AND expires_at>unixepoch() AND $4>unixepoch()";
+        const POSTGRES: &str = "UPDATE nuts_session SET namespace=$1,name=$2,payload=$3,expires_at=$4
+             WHERE namespace=$5 AND name=$6 AND payload=$7 AND expires_at>$8
+               AND expires_at>EXTRACT(EPOCH FROM clock_timestamp()) AND $4>EXTRACT(EPOCH FROM clock_timestamp())";
+        let query = sqlx::query(if self.sqlite { SQLITE } else { POSTGRES })
+            .bind(new.0)
+            .bind(digest(new.1))
+            .bind(serde_json::to_string(new.2)?)
+            .bind(expires)
+            .bind(old.0)
+            .bind(digest(old.1))
+            .bind(serde_json::to_string(old.2)?);
+        let mut writer = self.write_pool().acquire().await?;
+        let result = query
+            .bind(now())
+            .execute(&mut *writer)
+            .instrument(self.sql_span("UPDATE"))
+            .await?;
+        Ok(result.rows_affected() == 1 && expires > now())
     }
     pub async fn prune(&self) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM nuts_session WHERE expires_at<=$1")
@@ -330,6 +381,14 @@ impl Store {
             .await?
             .rows_affected())
     }
+}
+// A pool queue, lock or network wait can extend past the deadline used by
+// the SQL filter. Recheck at the caller before releasing any session data.
+fn decode_live<T: DeserializeOwned>(row: Option<(String, i64)>) -> Result<Option<T>> {
+    decode(
+        row.filter(|(_, deadline)| *deadline > now())
+            .map(|(value, _)| value),
+    )
 }
 fn decode<T: DeserializeOwned>(row: Option<String>) -> Result<Option<T>> {
     row.map(|s| serde_json::from_str(&s).map_err(|_| Error::internal()))
