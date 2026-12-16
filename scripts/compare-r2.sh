@@ -125,6 +125,8 @@ final_comparison() {
     turbo="$CARGO_TARGET_DIR/turbo/bin/nuts-node"
     check_binaries "$bin/late-$base" "$turbo"
     profile=$(cat "$CARGO_TARGET_DIR/turbo/profile-path")
+    cp "${profile%.profdata}.training.json" "$out/training.json"
+    basename "$profile" .profdata >"$out/profile.sha256"
     NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh bench
     python3 scripts/bench_report.py --save-criterion "$out/criterion-r2.json" --simd
     python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/late-$base" --rust "pgo=$turbo"

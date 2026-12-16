@@ -38,5 +38,7 @@ digest=$(python3 -c 'import hashlib,sys; print(hashlib.file_digest(open(sys.argv
 profile="$root/$digest.profdata"
 mv "$work/merged.profdata" "$profile"
 NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh
+# Keep the sanitized training counts beside the profile for reproducibility.
+cp "$work/training.json" "$root/$digest.training.json"
 printf '%s\n' "$profile" > "$root/profile-path"
 printf 'Merged profile %s\n' "$profile"

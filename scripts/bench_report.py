@@ -78,6 +78,8 @@ def collect(folder, allocator):
             ["git", "rev-parse", "v6.2.23-r1^{commit}"], cwd=ROOT, text=True
         ).strip(),
         "allocator": allocator,
+        "pgo_training": {"profile_sha256": (folder/"profile.sha256").read_text().strip(),
+                         "http": read(folder/"training.json")},
         "ablation": {name: read(folder/f"{name}.json") for name in ("build", "paths", "allocators", "pgo")},
         "controls": {name: read(folder/f"{name}.json") for name in ("distinct", "serial")},
         "go_benchmarks": go_benchmarks(folder/"go.txt"),
@@ -117,6 +119,11 @@ def validate(data):
     assert ab["paths"]["sha256"]["simd"] == ab["allocators"]["sha256"]["mimalloc"]
     assert ab["allocators"]["sha256"][data["allocator"]] == ab["pgo"]["sha256"]["plain"]
     assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
+    training = data["pgo_training"]
+    assert re.fullmatch(r"[a-f0-9]{64}", training["profile_sha256"])
+    assert training["http"]["source_sha256"] == http["source_sha256"]
+    train, = training["http"]["runs"]["train"]
+    assert set(train) == set(OPERATIONS) and all(t["count"] > 0 for t in train.values())
     distinct, serial = data["controls"]["distinct"], data["controls"]["serial"]
     assert distinct["source_sha256"] == serial["source_sha256"] == http["source_sha256"]
     assert distinct["sha256"] == http["sha256"] and distinct["connections"] == 1
@@ -149,6 +156,10 @@ def memory(run, label):
     return ready/1024, loaded/1024
 
 
+def relative(run, before, after, key="rps"):
+    return geometric_mean(metric(run, after, op, key)/metric(run, before, op, key) for op in OPERATIONS)
+
+
 def ablations(data):
     ab = data["ablation"]
     for label, run, before, after in [
@@ -165,7 +176,8 @@ def ablations(data):
         ("PGO", "pgo", "plain", "pgo"),
     ]:
         ratios = [metric(ab[run], after, op)/metric(ab[run], before, op) for op in OPERATIONS]
-        yield [label, *(f"{value-1:+.1%}" for value in ratios + [geometric_mean(ratios)])]
+        tail = relative(ab[run], before, after, "p99_us")
+        yield [label, *(f"{value-1:+.1%}" for value in ratios + [geometric_mean(ratios), tail])]
 
 
 def table(columns, rows):
@@ -182,7 +194,7 @@ def report(data):
     total = requests(run)
     slow = sum(s["over_1s"] for trials in run["runs"].values() for t in trials for s in t.values())
     out = ["# Nuts v6.2.23 performance", "",
-           f"Go at `{run['go_commit'][:12]}`, Rust R1 at `{data['r1_commit'][:12]}` and Rust R2 built from `{run['rust_commit'][:12]}` ran on the same host, one server at a time.",
+           f"Go at `{run['go_commit'][:12]}`, Rust `v6.2.23-r1` at `{data['r1_commit'][:12]}` and the `v6.2.23-r2` turbo build from `{run['rust_commit'][:12]}` ran on the same host, one server at a time.",
            f"The client checked **{total:,} responses** in the three-way run, excluding warm-up. It rejected any wrong status, missing response marker or repeated service token. {slow:,} responses reached the one-second histogram bucket.",
            "", "## Throughput", "",
            "Values are medians of five trials in requests per second. Ratios divide the two medians.", ""]
@@ -191,6 +203,7 @@ def report(data):
         go, r1, r2 = (metric(run, k, op) for k in SERVERS)
         rows.append([title, f"{go:,.0f}", f"{r1:,.0f}", f"{r2:,.0f}", f"{r2/go:.2f}×", f"{r2/r1:.2f}×"])
     out += table(["Request", "Go", "R1", "R2", "R2 / Go", "R2 / R1"], rows)
+    out += [f"The geometric mean of the six throughput ratios was **{relative(run,'go','r2'):.2f}× Go** and **{relative(run,'r1','r2'):.2f}× R1**. Each operation has equal weight.", ""]
     out += ["## Latency", "", "Microseconds, median of the five trial percentiles. Lower is better.", ""]
     out += table(["Request", "Go p50", "R1 p50", "R2 p50", "Go p99", "R1 p99", "R2 p99"],
                  ([title, *(f"{metric(run, k, op, m):,.0f}" for m in ("p50_us", "p99_us") for k in SERVERS)]
@@ -200,15 +213,18 @@ def report(data):
     for k, title in SERVERS.items():
         times = [s["ms"] for s in run["startup"][k]]
         ready, loaded = memory(run, k)
-        rows.append([title, f"{median(times):.1f}", f"{min(times):.1f}–{max(times):.1f}", f"{ready:.1f}", f"{loaded:.1f}",
+        reads = median(max(s["rss_kib"] for op,s in trial.items() if op != "s2s") for trial in run["runs"][k])/1024
+        rows.append([title, f"{median(times):.1f}", f"{min(times):.1f}–{max(times):.1f}", f"{ready:.1f}", f"{reads:.1f}", f"{loaded:.1f}",
                      f"{run['binary_bytes'][k]/2**20:.1f}"])
-    out += table(["Server", "Startup ms", "Range ms", "Ready RSS MiB", "Loaded RSS MiB", "Binary MiB"], rows)
+    out += table(["Server", "Startup ms", "Range ms", "Ready MiB", "Reads MiB", "Loaded MiB", "Binary MiB"], rows)
     out += [
         "Each binary ran once before 21 timed launches. Startup ends at the first successful internal `/status` response. The harness polls every 2 ms after connection errors and uses a new database for every launch.",
-        "Ready RSS is the median at readiness. Loaded RSS is the median of the largest server RSS sample in each trial. The harness samples with `ps` after each workload, so it can miss peaks. Client memory is excluded.",
+        "Ready RSS is the median at readiness. Reads and Loaded give the median of the largest server RSS sample in each trial before and including fresh token issuance, respectively. Faster servers issue and retain more tokens in the same time. The harness samples with `ps` after each workload, so it can miss peaks. Client memory is excluded.",
         "", "## What changed throughput", "",
-        "Each row compares two builds in the same run. Positive values mean more requests per second. The last column gives the geometric mean of the six ratios with equal weight. Small differences can be noise.", ""]
-    out += table(["Change", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Mean"], ablations(data))
+        "Each row compares two builds in the same run. The two mean columns use geometric means across six workloads. Higher throughput and lower p99 are better. Small differences can be noise.", ""]
+    out += table(["Change", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Mean req/s", "Mean p99"], ablations(data))
+    if run["cpu"] == "Apple M1 Pro" and "rustc 1.100.1" in run["rust_version"]:
+        out += ["On this Apple M1 Pro, rustc emitted the same LLVM CPU name (`apple-m1`) and target features for the portable target and `-C target-cpu=native`. Both already expose NEON, AES, SHA-2 and LSE atomics. The native run shows no clear extra gain.", ""]
     out += [
         "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes accumulate on mimalloc. A second allocator run checks whether the choice still holds after digest reuse. PGO compares the final code with and without profile feedback.",
         "", "### Allocators", "",
@@ -278,6 +294,7 @@ def report(data):
     out += [
         "## Method and limits", "",
         f"- {run['cpu']}, {run['logical_cpu']} logical CPUs, {run['memory_bytes']/2**30:.0f} GiB RAM. {run['platform']}. `{run['go_version']}`. `{run['rust_version']}`.",
+        f"- PGO trained on {requests(data['pgo_training']['http']):,} measured HTTP responses across all six operations and the Criterion suite. Training is separate from all reported benchmarks. The raw data records the merged profile digest and source fingerprint.",
         "- Each trial rotates server order and read order. The Go client uses 12 persistent HTTP/1.1 connections on loopback with one request in flight per connection. It warms up for one second, measures for five seconds and drains outstanding requests. Timing includes response validation. Histograms round up to one microsecond.",
         "- The servers use development mode, two listeners, filesystem keys, SQLite, the same policy and no internal bearer middleware. HTTP logging is off, verbosity is warn and output goes to the null device. Rust still formats internal audit events.",
         "- Go uses memory for tokens and nonces. Rust persists hashed replay markers and encrypted token records. Concurrent SQLite claims can share a durable commit. PostgreSQL correctness was tested separately.",
