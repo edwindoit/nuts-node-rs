@@ -35,6 +35,7 @@ config:
   help: Implemented
   strictmode: Implemented
   discovery: Implemented
+  discovery.client.refresh_interval: Deprecated fallback when refreshinterval is zero
   vcr.openid4vci: Implemented
   jsonld.contexts: Pinned built-ins, local mappings and explicit remote allowlist
   url: Implemented

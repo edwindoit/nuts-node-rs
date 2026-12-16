@@ -15,7 +15,6 @@ moka.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-humantime.workspace = true
 ipnet.workspace = true
 reqwest.workspace = true
 serde.workspace = true

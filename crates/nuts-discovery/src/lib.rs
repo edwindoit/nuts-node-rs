@@ -201,7 +201,7 @@ impl Discovery {
         Ok(Self(Arc::new(Inner {
             base: config.url().into(),
             services,
-            interval: config.duration("discovery.client.refreshinterval")?,
+            interval: config.discovery_interval()?,
             db,
             vcr,
             http,

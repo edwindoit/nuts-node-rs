@@ -2,6 +2,7 @@
 //! Shared configuration, wire errors and guarded outbound HTTP.
 mod cache;
 mod config;
+mod duration;
 mod error;
 mod json;
 mod outbound;

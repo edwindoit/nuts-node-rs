@@ -246,14 +246,14 @@ def replicated_renewal(postgres):
 
 def refresh():
     a,b=Node("rust"),Node("rust")
-    with tls_nodes(a,b),a.run("--discovery.server.ids="+S,prepare=service(a,6)),b.run("--discovery.client.refreshinterval=150ms",prepare=service(a,6)):
+    with tls_nodes(a,b),a.run("--discovery.server.ids="+S,prepare=service(a,6)),b.run("--discovery.client.refreshinterval=0","--discovery.client.refresh_interval=.15s",prepare=service(a,6)):
         who,_=organization(b,"refresh")
         b.internal(Q+"/"+who,"POST")
         wait_for(lambda:a.public(P)["timestamp"]>=2)
         assert len(a.internal(Q))==1
         b.internal(Q+"/"+who,"DELETE")
         assert a.internal(Q)==[]
-    print("PASS  automatic discovery renewal")
+    print("PASS  automatic discovery renewal with the legacy interval fallback")
 
 if __name__=="__main__":
     for pair in [("go","rust"),("rust","go"),("rust","rust")]:

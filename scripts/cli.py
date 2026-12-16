@@ -27,7 +27,7 @@ def config(binary, *args, env=None):
 def layers():
     assert "create-did" in cli(RUST,"help","vdr")
     a,b=config(GO),config(RUST)
-    assert len(a)==105 and len(b)==45
+    assert len(a)==105 and len(b)==46
     assert b.keys()-a.keys()=={"storage.sql.maxconnections","policy.url"}
     for key in b.keys() & a.keys():
         if key=="didmethods":
@@ -56,6 +56,18 @@ def layers():
             assert options["http.internal.address"]=="env" and options["http.public.address"]=="cli"
             assert options["auth.authorizationendpoint.enabled"]=="true"
             assert options["pki.softfail"]==options["vcr.openid4vci.enabled"]=="false"
+        for reverse in [True,False]:
+            options={"refreshinterval":"3s","refresh_interval":"7s"}
+            if reverse:
+                options=dict(reversed(list(options.items())))
+            path.write_text(yaml.safe_dump({**source,"discovery":{"client":options}},sort_keys=False))
+            for binary in (GO,RUST):
+                cfg=config(binary,env=env)
+                for key,value in options.items():
+                    assert cfg["discovery.client."+key]==value,(key,cfg["discovery.client."+key])
+                cfg=config(binary,"--discovery.client.refresh_interval=2s",env={**env,"NUTS_DISCOVERY_CLIENT_REFRESHINTERVAL":"0s"})
+                assert cfg["discovery.client.refreshinterval"]=="0s"
+                assert cfg["discovery.client.refresh_interval"]=="2s"
         env["NUTS_STORAGE_SQL_CONNECTION"]="postgresql://test:do-not-print@example.test/db"
         for url_key in ("URL","POLICY_URL","PKI_DENYLIST_URL","TRACING_ENDPOINT"):
             env["NUTS_"+url_key]="https://test:do-not-print@example.test?token=do-not-print"

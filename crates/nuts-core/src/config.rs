@@ -10,6 +10,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 const DEFAULT_FILE: &str = "./config/nuts.yaml";
+const DISCOVERY_REFRESH: &str = "discovery.client.refreshinterval";
+const LEGACY_REFRESH: &str = "discovery.client.refresh_interval";
 const DEFAULTS: &[(&str, &str)] = &[
     ("configfile", DEFAULT_FILE),
     ("strictmode", "true"),
@@ -50,7 +52,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("auth.accesstokenlifespan", "60"),
     ("auth.authorizationendpoint.enabled", "false"),
     ("discovery.server.ids", ""),
-    ("discovery.client.refreshinterval", "10m"),
+    (DISCOVERY_REFRESH, "10m"),
+    (LEGACY_REFRESH, "0s"),
     ("discovery.definitions.directory", "./config/discovery"),
     ("jsonld.contexts.localmapping", ""),
     (
@@ -164,12 +167,19 @@ impl Config {
         self.get(key).parse().unwrap_or_default()
     }
     pub fn duration(&self, key: &str) -> Result<Duration> {
-        humantime::parse_duration(self.get(key))
-            .ok()
+        crate::duration::parse(self.get(key))
             .filter(|v| {
-                (!v.is_zero() || key == "discovery.client.refreshinterval") && v.as_secs() <= 86400
+                (!v.is_zero() || matches!(key, DISCOVERY_REFRESH | LEGACY_REFRESH))
+                    && *v <= Duration::from_secs(86400)
             })
             .ok_or_else(|| Error::invalid(format!("invalid duration for {key}")))
+    }
+    /// discovery/module.go uses the deprecated setting only when the
+    /// current interval is explicitly zero. YAML order must not affect it.
+    pub fn discovery_interval(&self) -> Result<Duration> {
+        let refresh = self.duration(DISCOVERY_REFRESH)?;
+        let legacy = self.duration(LEGACY_REFRESH)?;
+        Ok(if refresh.is_zero() { legacy } else { refresh })
     }
     pub fn address(&self, key: &str) -> String {
         let v = self.get(key);
@@ -341,11 +351,7 @@ impl Config {
             }
             return Ok(());
         }
-        let key = if prefix == "discovery.client.refresh_interval" {
-            "discovery.client.refreshinterval"
-        } else {
-            prefix
-        };
+        let key = prefix;
         let slot = self
             .options
             .get_mut(key)
@@ -374,13 +380,9 @@ impl Config {
                 return Err(Error::invalid(format!("invalid integer: {key}")));
             }
         }
-        for k in [
-            "httpclient.timeout",
-            "vcr.openid4vci.timeout",
-            "discovery.client.refreshinterval",
-        ] {
-            self.duration(k)?;
-        }
+        self.duration("httpclient.timeout")?;
+        self.duration("vcr.openid4vci.timeout")?;
+        self.discovery_interval()?;
         if self.integer("auth.clockskew") > 60_000
             || !(1..=86400).contains(&self.integer("auth.accesstokenlifespan"))
             || !(1..=1024).contains(&self.integer("storage.sql.maxconnections"))
@@ -501,12 +503,56 @@ mod tests {
         assert_eq!(c.address("http.internal.address"), "0.0.0.0:9999");
     }
     #[tokio::test]
+    async fn discovery_refresh_fallback() {
+        for (primary, old, expected) in [("0", "0s", 0), ("0s", ".5s", 500), ("2s", "1s", 2000)] {
+            for reverse in [false, true] {
+                let mut config = Config::default();
+                let mut settings = [
+                    format!("refreshinterval: {primary}"),
+                    format!("refresh_interval: {old}"),
+                ];
+                if reverse {
+                    settings.reverse()
+                }
+                config
+                    .apply_yaml(
+                        format!("discovery:\n  client:\n    {}\n", settings.join("\n    "))
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    config.discovery_interval().unwrap(),
+                    Duration::from_millis(expected)
+                );
+            }
+        }
+        let (_, config) = Config::load(
+            [
+                "server",
+                "--strictmode=false",
+                "--url=http://localhost",
+                "--discovery.client.refresh_interval=1s",
+            ]
+            .map(String::from),
+            [],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            config.discovery_interval().unwrap(),
+            Duration::from_secs(600)
+        );
+    }
+    #[tokio::test]
     async fn strict_and_invalid_settings_fail_closed() {
         for flag in [
             "--strictmode=maybe",
             "--http.internal.auth.type=bogus",
             "--auth.clockskew=999999",
             "--httpclient.timeout=0s",
+            "--httpclient.timeout=1w",
+            "--httpclient.timeout=24h1ns",
+            "--discovery.client.refresh_interval=-1s",
             "--strictmode=true",
         ] {
             assert!(
