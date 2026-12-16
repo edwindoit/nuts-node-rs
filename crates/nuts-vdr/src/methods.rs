@@ -27,6 +27,38 @@ const ENCODE: &AsciiSet = &CONTROLS
 fn invalid() -> Error {
     Error::invalid("invalid did:web")
 }
+/// Parse a DID without a path, query or fragment. The v6.2.23 go-did
+/// dependency accepts ASCII idchars and complete percent-encoded octets.
+/// Keep the original spelling, as it is used for key and issuer equality.
+pub fn parse_did(did: &str) -> Result<(&str, &str)> {
+    let bad = || Error::invalid("invalid DID");
+    let (method, id) = did
+        .strip_prefix("did:")
+        .and_then(|s| s.split_once(':'))
+        .ok_or_else(bad)?;
+    if did.len() > 8192
+        || method.is_empty()
+        || id.is_empty()
+        || !method
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let mut bytes = id.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'%' {
+            if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+            {
+                return Err(bad());
+            }
+        } else if !c.is_ascii_alphanumeric() && !matches!(c, b'.' | b'-' | b'_' | b':') {
+            return Err(bad());
+        }
+    }
+    Ok((method, id))
+}
 pub fn did_web(input: &str) -> Result<String> {
     let u = Url::parse(input)?;
     if !matches!(u.scheme(), "https" | "http")
@@ -47,16 +79,11 @@ pub fn did_web(input: &str) -> Result<String> {
         did.push(':');
         did.push_str(&utf8_percent_encode(element, ENCODE).to_string());
     }
+    parse_did(&did)?;
     Ok(did)
 }
 fn decode(s: &str) -> Result<std::borrow::Cow<'_, str>> {
-    if s.is_empty()
-        || s.match_indices('%').any(|(i, _)| {
-            !s.as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-        })
-    {
+    if s.is_empty() {
         return Err(invalid());
     }
     let value = percent_decode_str(s).decode_utf8().map_err(|_| invalid())?;
@@ -69,7 +96,10 @@ fn decode(s: &str) -> Result<std::borrow::Cow<'_, str>> {
     Ok(value)
 }
 pub fn web_url(did: &str) -> Result<Url> {
-    let mut parts = did.strip_prefix("did:web:").ok_or_else(invalid)?.split(':');
+    let ("web", id) = parse_did(did)? else {
+        return Err(invalid());
+    };
+    let mut parts = id.split(':');
     let authority = decode(parts.next().ok_or_else(invalid)?)?;
     if authority.contains('@') || authority.ends_with(':') {
         return Err(invalid());
@@ -136,6 +166,36 @@ pub fn key(did: &str, id: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn did_syntax_matches_pinned_parser() {
+        for id in [
+            "did:123:1",
+            "did:web:node.nl%3A443:iam:a._-b",
+            "did:x509:0:sha256:abc::subject:CN:A%2BB",
+        ] {
+            let (method, raw) = parse_did(id).unwrap();
+            assert_eq!(format!("did:{method}:{raw}"), id);
+        }
+        for id in [
+            "did:",
+            "DID:web:x",
+            "did:Web:x",
+            "did::id",
+            "did:web:",
+            "did:web:a/b",
+            "did:web:a#b",
+            "did:web:a?b",
+            "did:web:a+b",
+            "did:web:a%b",
+            "did:web:a%xx",
+            "did:web:a%0x",
+            "did:web:a ",
+            "did:web:α",
+            "did:web:a~b",
+        ] {
+            assert!(parse_did(id).is_err(), "{id}");
+        }
+    }
     #[test]
     fn web_encoding_and_traversal() {
         for u in [

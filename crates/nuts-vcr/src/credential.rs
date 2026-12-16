@@ -56,7 +56,7 @@ impl Credential {
         if id.len() > 8320
             || issuer.len() > 8192
             || subject.len() > 8192
-            || !issuer.starts_with("did:")
+            || nuts_vdr::parse_did(&issuer).is_err()
             || !has(&document, "@context", ld::VC)
             || !has(&document, "type", "VerifiableCredential")
         {
@@ -81,7 +81,7 @@ impl Credential {
                 || id
                     .split_once('#')
                     .is_none_or(|(did, s)| did != issuer || s.is_empty())
-                || !subject.starts_with("did:")
+                || nuts_vdr::parse_did(&subject).is_err()
             {
                 return Err(Error::invalid("invalid Nuts credential ID or context"));
             }
@@ -333,8 +333,7 @@ impl Vcr {
         }
         let cs = normalize_subject(template.clone())?["credentialSubject"].take();
         let subject = field(&cs, "id")?.to_owned();
-        if !subject.starts_with("did:") || subject.len() > 370 || subject.contains(['#', '?', ' '])
-        {
+        if subject.len() > 370 || nuts_vdr::parse_did(&subject).is_err() {
             return Err(Error::invalid("invalid credential subject DID"));
         }
         let mut doc = json!({"@context":contexts,"type":singleton(types),"id":id(&signer.did),"issuer":signer.did,"issuanceDate":timestamp(issued)?,"credentialSubject":cs});

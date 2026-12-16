@@ -6,7 +6,7 @@ mod methods;
 mod service;
 mod x509;
 
-pub use methods::{did_web, web_url};
+pub use methods::{did_web, parse_did, web_url};
 use nuts_core::{
     Cacheable, Config, Error, Outbound, Result, field, json_weight, timestamp, values,
 };
@@ -80,20 +80,7 @@ impl Vdr {
         &self.root
     }
     pub async fn resolve(&self, did: &str, header: Option<&Value>) -> Result<Arc<Resolution>> {
-        let invalid = || Error::invalid("invalid DID");
-        if did.len() > 8192
-            || !did.is_ascii()
-            || did
-                .bytes()
-                .any(|c| c.is_ascii_control() || matches!(c, b'#' | b'?' | b' '))
-        {
-            return Err(invalid());
-        }
-        let (method, id) = did
-            .strip_prefix("did:")
-            .and_then(|s| s.split_once(':'))
-            .filter(|(_, id)| !id.is_empty())
-            .ok_or_else(invalid)?;
+        let (method, id) = parse_did(did)?;
         let document = match method {
             "web" => {
                 if did == self.root

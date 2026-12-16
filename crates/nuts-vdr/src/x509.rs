@@ -44,12 +44,8 @@ pub async fn document(did: &str, reference: &str, header: &Value, pki: &Pki) -> 
         let group = words.next().ok_or_else(invalid)?;
         let mut found = false;
         while let Some(key) = words.next() {
-            let encoded = words
-                .next()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(invalid)?
-                .replace('+', " ");
-            let val = percent_decode_str(&encoded)
+            let encoded = words.next().filter(|v| !v.is_empty()).ok_or_else(invalid)?;
+            let val = percent_decode_str(encoded)
                 .decode_utf8()
                 .map_err(|_| invalid())?;
             if !matches(&leaf, group, key, &val) {
@@ -150,26 +146,28 @@ pub fn validate_x509_assertions(
     for clause in policy.split("::").skip(1) {
         let mut words = clause.split(':');
         let group = words.next().ok_or_else(invalid)?;
+        // The resolver checked all clauses against the certificate. For
+        // claim lookup vcr/credential/validator.go uses the final group of
+        // each name. Earlier groups do not authorize additional claims.
+        let mut group_values = std::collections::BTreeMap::new();
         while let Some(k) = words.next() {
-            let encoded = words.next().ok_or_else(invalid)?.replace('+', " ");
-            let val = percent_decode_str(&encoded)
+            let encoded = words.next().ok_or_else(invalid)?;
+            let val = percent_decode_str(encoded)
                 .decode_utf8()
-                .map_err(|_| invalid())?
-                .into_owned();
-            if clauses.insert((group, k), val).is_some() {
+                .map_err(|_| invalid())?;
+            if group_values.insert(k, val).is_some() {
                 return Err(invalid());
             }
         }
+        clauses.insert(group, group_values);
     }
     for (group, assertions) in subject.as_object().ok_or_else(invalid)? {
         if group == "id" {
             continue;
         }
+        let policy = clauses.get(group.as_str()).ok_or_else(invalid)?;
         for (k, v) in assertions.as_object().ok_or_else(invalid)? {
-            if clauses
-                .get(&(group.as_str(), k.as_str()))
-                .is_none_or(|s| v != s)
-            {
+            if policy.get(k.as_str()).is_none_or(|s| v != s.as_ref()) {
                 return Err(invalid());
             }
         }

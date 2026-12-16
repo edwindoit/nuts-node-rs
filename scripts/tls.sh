@@ -6,6 +6,7 @@ out=${NUTS_TOOLS:-/tmp/nuts-tools}
 mkdir -p "$out"
 export GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0
 go build -o "$out/tlsproxy" "$here/tlsproxy/main.go"
+go build -o "$out/x509-cases" "$here/oracle-ca/x509_cases.go"
 cd "$ref"
 commit=9c3bc8e0a2ada88973399f3066d63590df229c6e
 test "$(git rev-parse HEAD)" = "$commit"

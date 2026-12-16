@@ -73,7 +73,7 @@ impl Credential {
             || self.issuer.len() > 370
             || self.subject.len() > 370
             || self.kind.len() > 100
-            || !self.subject.starts_with("did:")
+            || nuts_vdr::parse_did(&self.subject).is_err()
         {
             return Err(Error::invalid("credential does not fit the v6 SQL schema"));
         }

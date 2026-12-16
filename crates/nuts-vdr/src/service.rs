@@ -14,11 +14,7 @@ fn reference(endpoint: &str) -> Result<(&str, String)> {
     let (did, query) = endpoint
         .split_once("/serviceEndpoint?")
         .ok_or_else(invalid)?;
-    if !did.starts_with("did:")
-        || did.contains(['/', '#', '?'])
-        || query.len() > 1024
-        || query.contains('#')
-    {
+    if crate::parse_did(did).is_err() || query.len() > 1024 || query.contains('#') {
         return Err(invalid());
     }
     let mut params = form_urlencoded::parse(query.as_bytes());
