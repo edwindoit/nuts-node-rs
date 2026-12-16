@@ -213,7 +213,7 @@ impl Vcr {
             sqlx::query("DELETE FROM wallet_credential WHERE holder_did=$1 AND credential_id=$2")
                 .bind(holder)
                 .bind(id)
-                .execute(self.db.pool())
+                .execute(self.db.write_pool())
                 .await?;
         if r.rows_affected() == 0 {
             return Err(missing());

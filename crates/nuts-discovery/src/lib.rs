@@ -196,7 +196,7 @@ impl Discovery {
         }
         for id in services.keys() {
             sqlx::query("INSERT INTO discovery_service(id,last_lamport_timestamp,seed) VALUES($1,0,'') ON CONFLICT(id) DO NOTHING")
-                .bind(id).execute(db.pool()).await?;
+                .bind(id).execute(db.write_pool()).await?;
         }
         Ok(Self(Arc::new(Inner {
             base: config.url().into(),

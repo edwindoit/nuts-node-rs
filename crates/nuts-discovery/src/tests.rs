@@ -96,7 +96,7 @@ async fn restored_proof_reappears_once_after_cursor_advanced() -> Result<()> {
     d.register(s, vp.clone()).await?;
     let id: String =
         sqlx::query_scalar("UPDATE discovery_presentation SET validated=0 RETURNING id")
-            .fetch_one(d.0.db.pool())
+            .fetch_one(d.0.db.write_pool())
             .await?;
     let before = d.delta(s, 0).await?;
     assert_eq!(before.timestamp, 1);
@@ -133,7 +133,7 @@ async fn expiry_pruning_and_bound_search() -> Result<()> {
     }
     sqlx::query("UPDATE discovery_presentation SET presentation_expiration=$1")
         .bind(now())
-        .execute(d.0.db.pool())
+        .execute(d.0.db.write_pool())
         .await?;
     assert!(d.search(s, BTreeMap::new()).await?.is_empty());
     assert!(d.delta(s, 0).await?.entries.is_empty());

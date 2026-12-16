@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Clone)]
 pub struct Store {
     pool: AnyPool,
+    writer: Option<AnyPool>,
     sqlite: bool,
 }
 
@@ -68,32 +69,71 @@ impl Store {
             .parse::<AnyConnectOptions>()
             .map_err(|_| Error::invalid("invalid SQL configuration"))?
             .disable_statement_logging();
-        let pool = AnyPoolOptions::new()
-            .max_connections(if memory { 1 } else { limit.clamp(1, 1024) })
-            .min_connections(1)
-            .max_lifetime(None)
-            .idle_timeout(None)
-            .acquire_timeout(Duration::from_secs(8))
-            .after_connect(move |conn, _| {
-                Box::pin(async move {
-                    if sqlite {
-                        conn.execute("PRAGMA busy_timeout=5000").await?;
-                        conn.execute("PRAGMA foreign_keys=ON").await?;
-                        if !memory {
-                            conn.execute("PRAGMA journal_mode=WAL").await?;
+        // SQLite allows a single writer, even in WAL mode. A one-connection
+        // pool queues writers fairly, without making worker threads compete
+        // through SQLite's busy handler. Never exceed the configured total.
+        let limit = if memory { 1 } else { limit.clamp(1, 1024) };
+        let split = sqlite && limit > 1;
+        let options = move |size, read_only| {
+            AnyPoolOptions::new()
+                .max_connections(size)
+                .min_connections(1)
+                // A local SQLite worker has no idle network connection to
+                // probe. Avoid a worker round trip on every checkout.
+                .test_before_acquire(!sqlite)
+                .max_lifetime(None)
+                .idle_timeout(None)
+                .acquire_timeout(Duration::from_secs(8))
+                .after_connect(move |conn, _| {
+                    Box::pin(async move {
+                        if sqlite {
+                            conn.execute("PRAGMA busy_timeout=5000").await?;
+                            conn.execute("PRAGMA foreign_keys=ON").await?;
+                            if !memory {
+                                conn.execute("PRAGMA journal_mode=WAL").await?;
+                            }
+                            if read_only {
+                                conn.execute("PRAGMA query_only=ON").await?;
+                            }
                         }
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 })
-            })
+        };
+        let writer = if split {
+            Some(options(1, false).connect_with(opts.clone()).await?)
+        } else {
+            None
+        };
+        let pool = options(limit - u32::from(split), split)
             .connect_with(opts)
             .await?;
-        let this = Self { pool, sqlite };
+        let this = Self {
+            pool,
+            writer,
+            sqlite,
+        };
         this.migrate().await?;
         Ok(this)
     }
+    /// Use for reads. The dedicated SQLite reader pool rejects mutations.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+    /// Execute a single mutation outside an explicit transaction.
+    pub fn write_pool(&self) -> &AnyPool {
+        self.writer.as_ref().unwrap_or(&self.pool)
+    }
+    pub fn connections(&self) -> (u32, usize) {
+        let size = self.pool.size() + self.writer.as_ref().map_or(0, AnyPool::size);
+        let idle = self.pool.num_idle() + self.writer.as_ref().map_or(0, AnyPool::num_idle);
+        (size, idle)
+    }
+    pub async fn close(&self) {
+        if let Some(writer) = &self.writer {
+            writer.close().await;
+        }
+        self.pool.close().await;
     }
     pub fn sqlite(&self) -> bool {
         self.sqlite
@@ -107,7 +147,7 @@ impl Store {
     pub async fn begin(&self) -> Result<Tx> {
         // Reserve a write slot before issuing read-modify-write statements.
         if self.sqlite {
-            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+            Ok(self.write_pool().begin_with("BEGIN IMMEDIATE").await?)
         } else {
             Ok(self.pool.begin().await?)
         }
@@ -147,6 +187,11 @@ impl Store {
         Ok(())
     }
     pub async fn healthy(&self) -> bool {
+        if let Some(writer) = &self.writer
+            && sqlx::query("SELECT 1").execute(writer).await.is_err()
+        {
+            return false;
+        }
         sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
     }
     pub async fn get<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
@@ -166,7 +211,7 @@ impl Store {
         value: &T,
     ) -> Result<()> {
         sqlx::query("INSERT INTO nuts_kv (namespace,name,payload) VALUES ($1,$2,$3) ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,revision=nuts_kv.revision+1")
-            .bind(space).bind(key).bind(serde_json::to_string(value)?).execute(&self.pool).await?;
+            .bind(space).bind(key).bind(serde_json::to_string(value)?).execute(self.write_pool()).await?;
         Ok(())
     }
     pub async fn delete(&self, space: &str, key: &str) -> Result<bool> {
@@ -174,7 +219,7 @@ impl Store {
             sqlx::query("DELETE FROM nuts_kv WHERE namespace=$1 AND name=$2")
                 .bind(space)
                 .bind(key)
-                .execute(&self.pool)
+                .execute(self.write_pool())
                 .await?
                 .rows_affected()
                 > 0,
@@ -197,7 +242,7 @@ impl Store {
               ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
               WHERE nuts_session.expires_at<=$5")
               .bind(space).bind(digest(key)).bind(serde_json::to_string(value)?).bind(expires).bind(current)
-              .execute(&self.pool).instrument(self.sql_span("INSERT")).await?;
+              .execute(self.write_pool()).instrument(self.sql_span("INSERT")).await?;
         Ok(result.rows_affected() == 1)
     }
     pub async fn once(&self, space: &str, key: &str, expires: i64) -> Result<()> {
@@ -221,7 +266,7 @@ impl Store {
     /// Only one consumer can receive an unexpired authorization code.
     pub async fn take<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
         let row:Option<String>=sqlx::query_scalar("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3 RETURNING payload")
-            .bind(space).bind(digest(key)).bind(now()).fetch_optional(&self.pool).instrument(self.sql_span("DELETE")).await?;
+            .bind(space).bind(digest(key)).bind(now()).fetch_optional(self.write_pool()).instrument(self.sql_span("DELETE")).await?;
         decode(row)
     }
     /// Atomically advance a live single-use protocol session. A competing
@@ -237,10 +282,10 @@ impl Store {
         let previous = serde_json::to_string(old)?;
         let result = if let Some(value) = next {
             sqlx::query("UPDATE nuts_session SET payload=$1 WHERE namespace=$2 AND name=$3 AND payload=$4 AND expires_at>$5")
-                .bind(serde_json::to_string(value)?).bind(space).bind(name).bind(previous).bind(now()).execute(&self.pool).await?
+                .bind(serde_json::to_string(value)?).bind(space).bind(name).bind(previous).bind(now()).execute(self.write_pool()).await?
         } else {
             sqlx::query("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND payload=$3 AND expires_at>$4")
-                .bind(space).bind(name).bind(previous).bind(now()).execute(&self.pool).await?
+                .bind(space).bind(name).bind(previous).bind(now()).execute(self.write_pool()).await?
         };
         Ok(result.rows_affected() == 1)
     }
@@ -273,7 +318,7 @@ impl Store {
         .bind(digest(old.1))
         .bind(serde_json::to_string(old.2)?)
         .bind(current)
-        .execute(&self.pool)
+        .execute(self.write_pool())
         .instrument(self.sql_span("UPDATE"))
         .await?;
         Ok(result.rows_affected() == 1)
@@ -281,7 +326,7 @@ impl Store {
     pub async fn prune(&self) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM nuts_session WHERE expires_at<=$1")
             .bind(now())
-            .execute(&self.pool)
+            .execute(self.write_pool())
             .await?
             .rows_affected())
     }
@@ -374,7 +419,7 @@ mod tests {
         assert!(db.claim("expired", &key, &1, now() + 60).await.unwrap());
         sqlx::query("UPDATE nuts_session SET expires_at=0 WHERE namespace='expired' AND name=$1")
             .bind(digest(&key))
-            .execute(db.pool())
+            .execute(db.write_pool())
             .await
             .unwrap();
         assert!(db.session::<i32>("expired", &key).await.unwrap().is_none());
@@ -407,7 +452,7 @@ mod tests {
                 assert_eq!(item.metadata().unwrap().permissions().mode() & 0o077, 0);
             }
         }
-        db.pool.close().await;
+        db.close().await;
         let db = Store::connect(&dsn, 2).await.unwrap();
         assert_eq!(
             db.get::<String>("test", "key").await.unwrap().as_deref(),
@@ -437,6 +482,41 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn sqlite_writer_is_serial_and_does_not_block_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let dsn = sqlite::default_path(temp.path()).await.unwrap();
+        let db = Store::connect(&dsn, 3).await.unwrap();
+        assert_eq!(db.pool().options().get_max_connections(), 2);
+        assert_eq!(db.write_pool().options().get_max_connections(), 1);
+        assert!(
+            sqlx::query("DELETE FROM nuts_kv")
+                .execute(db.pool())
+                .await
+                .is_err()
+        );
+        db.put("test", "value", &1).await.unwrap();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("UPDATE nuts_kv SET payload='2'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // An open WAL transaction cannot starve independent readers. They
+        // continue to see the last committed version until the writer commits.
+        assert_eq!(db.get::<i32>("test", "value").await.unwrap(), Some(1));
+        assert!(db.write_pool().try_acquire().is_none());
+        let readers = tokio::try_join!(db.pool().acquire(), db.pool().acquire()).unwrap();
+        assert_eq!(db.connections(), (3, 0));
+        drop(readers);
+        tx.commit().await.unwrap();
+        assert_eq!(db.get::<i32>("test", "value").await.unwrap(), Some(2));
+        db.close().await;
+        assert!(db.pool().is_closed() && db.write_pool().is_closed());
+
+        let single = Store::connect(&dsn, 1).await.unwrap();
+        assert!(single.writer.is_none());
+        contract(single).await;
+    }
+    #[tokio::test]
     async fn sqlite() {
         contract(Store::memory().await.unwrap()).await;
         let temp = tempfile::tempdir().unwrap();
@@ -446,7 +526,7 @@ mod tests {
         );
         let db = Store::connect(&dsn, 4).await.unwrap();
         contract(db.clone()).await;
-        db.pool.close().await;
+        db.close().await;
         let db = Store::connect(&dsn, 4).await.unwrap();
         assert!(db.healthy().await);
     }

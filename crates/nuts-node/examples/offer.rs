@@ -36,6 +36,6 @@ async fn main() -> Result<()> {
         "json" => println!("{}", vcr.create_offer(&id).await?),
         _ => bail!("expected send or json"),
     }
-    db.pool().close().await;
+    db.close().await;
     Ok(())
 }

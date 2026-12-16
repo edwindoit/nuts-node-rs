@@ -84,7 +84,7 @@ async fn serve(config: Arc<Config>) -> Result<()> {
     refresh.abort();
     poll.abort();
     cleanup.abort();
-    db.pool().close().await;
+    db.close().await;
     Ok(outcome?)
 }
 

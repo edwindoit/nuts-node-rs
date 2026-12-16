@@ -275,7 +275,7 @@ impl KeyBackend for SqlBackend {
         sqlx::query("INSERT INTO nuts_key(name,ciphertext) VALUES($1,$2)")
             .bind(name)
             .bind(sealed)
-            .execute(self.db.pool())
+            .execute(self.db.write_pool())
             .await?;
         Ok(())
     }
@@ -289,7 +289,7 @@ impl KeyBackend for SqlBackend {
     async fn remove(&self, name: &str) -> Result<()> {
         sqlx::query("DELETE FROM nuts_key WHERE name=$1")
             .bind(name)
-            .execute(self.db.pool())
+            .execute(self.db.write_pool())
             .await?;
         Ok(())
     }
@@ -436,7 +436,7 @@ mod tests {
             assert!(ks.backend.save(&name, &key).await.is_err());
             if sql {
                 sqlx::query("UPDATE nuts_key SET name='swapped'")
-                    .execute(db.pool())
+                    .execute(db.write_pool())
                     .await
                     .unwrap();
                 assert!(ks.backend.load("swapped").await.is_err());
@@ -445,7 +445,7 @@ mod tests {
                 ks.discard(&name).await.unwrap();
             }
             sqlx::query("DELETE FROM key_reference")
-                .execute(db.pool())
+                .execute(db.write_pool())
                 .await
                 .unwrap();
             assert!(ks.get("kid").await.is_err());

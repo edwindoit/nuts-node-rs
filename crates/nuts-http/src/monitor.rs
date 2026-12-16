@@ -230,8 +230,7 @@ async fn metrics(State(m): State<Arc<Monitor>>) -> impl IntoResponse {
     let elapsed = m.duration_us.load(Ordering::Relaxed) as f64 / 1e6;
     let errors = m.failures.load(Ordering::Relaxed);
     let uptime = m.start.elapsed().as_secs();
-    let connections = m.db.pool().size();
-    let idle = m.db.pool().num_idle();
+    let (connections, idle) = m.db.connections();
     let active = m.scrape_in_flight.load(Ordering::Relaxed);
     let started = m.started_at;
     let [success, failure, busy] = m

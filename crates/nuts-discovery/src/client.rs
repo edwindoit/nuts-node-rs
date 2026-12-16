@@ -230,7 +230,7 @@ impl Discovery {
         )
         .bind(&s.id)
         .bind(subject)
-        .execute(self.0.db.pool())
+        .execute(self.0.db.write_pool())
         .await?;
         Ok(())
     }
@@ -338,13 +338,13 @@ impl Discovery {
                 // Preserve the replay marker until the original proof expires.
                 sqlx::query("DELETE FROM discovery_presentation WHERE id=$1")
                     .bind(id)
-                    .execute(self.0.db.pool())
+                    .execute(self.0.db.write_pool())
                     .await?;
             }
             Err(_) if previous != 0 => {
                 sqlx::query("UPDATE discovery_presentation SET validated=0 WHERE id=$1")
                     .bind(id)
-                    .execute(self.0.db.pool())
+                    .execute(self.0.db.write_pool())
                     .await?;
             }
             Ok(_) if previous == 0 => self.restore_validity(s, id).await?,

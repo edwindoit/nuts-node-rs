@@ -146,7 +146,7 @@ impl Discovery {
                 "UPDATE discovery_presentation SET validated=1 WHERE id=$1 AND validated=0",
             )
             .bind(id)
-            .execute(self.0.db.pool())
+            .execute(self.0.db.write_pool())
             .await?;
             return Ok(());
         }
