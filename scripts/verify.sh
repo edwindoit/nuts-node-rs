@@ -28,6 +28,7 @@ if [ "${NUTS_TEST_TURBO:-0}" = 1 ]; then
     features=$(cat "$target/turbo/bin/features")
     case "$features" in *simd-json*) core_features=nuts-core/simd-json ;; esac
     python3 -c 'import hashlib,sys; print("Testing",sys.argv[1],hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest())' "$RUST_NODE"
+    PYTHONPATH=scripts python3 -c 'from ops import shutdown; shutdown()'
 fi
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings

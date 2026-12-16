@@ -50,6 +50,10 @@ def main():
     assert any(p=="/v1/traces" and b"http.request" in data for p,data in Collector.messages)
     assert all(b"hidden" not in data for _,data in Collector.messages)
     assert rust.process.returncode==0
+    shutdown()
+    print("PASS  operations, listener isolation, YAML/CLI, OTLP redaction and SIGTERM/SIGINT restart")
+
+def shutdown():
     with tempfile.TemporaryDirectory() as work:
         node=Node("rust")
         with node.run(workdir=work):
@@ -59,7 +63,6 @@ def main():
         with node.run(workdir=work):
             assert node.resolve(doc["id"])["document"]==doc
         assert node.process.returncode==0
-    print("PASS  operations, listener isolation, YAML/CLI, OTLP redaction and SIGTERM/SIGINT restart")
 
 if __name__=="__main__":
     main()
