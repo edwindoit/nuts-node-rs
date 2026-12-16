@@ -2262,6 +2262,7 @@ name = "nuts-auth"
 version = "6.2.23"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "moka",
  "nuts-core",

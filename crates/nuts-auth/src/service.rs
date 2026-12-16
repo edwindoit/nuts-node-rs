@@ -255,6 +255,7 @@ pub(super) async fn token(
     let params = form(&headers, &body)?;
     let token = match field(&params, "grant_type")? {
         VPTOKEN => a.rfc021(&subject, &headers, &params).await?,
+        "authorization_code" => a.authorization_code(&subject, &headers, &params).await?,
         _ => {
             return Err(OAuth::new(
                 "unsupported_grant_type",

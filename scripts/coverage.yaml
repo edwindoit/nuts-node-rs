@@ -13,7 +13,15 @@ api:
   auth/iam.partial.yaml#OpenIDConfiguration: Signed entity statement
   auth/iam.partial.yaml#OAuthClientMetadata: Implemented, Rust software ID
   auth/iam.partial.yaml#presentationDefinition: Scope and owner policy
-  auth/iam.partial.yaml#handleTokenRequest: RFC 021 vp_token-bearer
+  auth/iam.partial.yaml#handleTokenRequest: RFC 021 vp_token-bearer and S256 authorization code
+  auth/iam.partial.yaml#handleAuthorizeRequest: Signed JAR for organization and employee wallets
+  auth/iam.partial.yaml#requestJWTByGet: One-use request URI
+  auth/iam.partial.yaml#requestJWTByPost: One-use wallet request with nonce
+  auth/iam.partial.yaml#callback: Authorization code exchange and application redirect
+  auth/iam.partial.yaml#handleAuthorizeResponse: Direct POST with bound nonce, audience and state
+  auth/v2.yaml#requestUserAccessToken: Preauthorized user and ephemeral did:jwk session
+  auth/v2.yaml#requestOpenid4VCICredentialIssuance: Experimental PKCE and JWT proof client
+  auth/v2.yaml#retrieveAccessToken: Go runtime pending response and one-use result
   auth/v2.yaml#requestServiceAccessToken: Bearer, DPoP, signed presentations and client cache
   auth/v2.yaml#introspectAccessToken: RFC 7662 with projected claims
   auth/v2.yaml#introspectAccessTokenExtended: Presentation definitions, submissions and proofs
@@ -54,6 +62,7 @@ config:
   tls.offload: Excluded gRPC
   tls.certheader: Excluded gRPC
   tracing: OTLP HTTP traces
+  auth.authorizationendpoint.enabled: Browser endpoints, disabled by default
   auth.http.timeout: Omitted legacy option
   auth.clockskew: Milliseconds, rounded up to seconds, capped at 5 seconds for RFC 021
   auth.accesstokenlifespan: v1 only, v2 tokens use the fixed 900 seconds

@@ -141,30 +141,51 @@ impl SqlBackend {
         );
         Ok(Self { db, wrapping_key })
     }
-    fn cipher(&self) -> Aes256Gcm {
-        Aes256Gcm::new((&*self.wrapping_key).into())
+}
+
+impl PrivateKey {
+    /// Encrypt the PKCS#8 material with a fresh GCM nonce. Context binds
+    /// the ciphertext to its intended tenant or key reference.
+    pub fn wrapped(&self, secret: &[u8; 32], context: &str) -> Result<String> {
+        let mut iv = [0; 12];
+        OsRng.fill_bytes(&mut iv);
+        let mut sealed = iv.to_vec();
+        let ct = Aes256Gcm::new(secret.into())
+            .encrypt(
+                &Nonce::from(iv),
+                Payload {
+                    msg: self.pkcs8()?.as_bytes(),
+                    aad: context.as_bytes(),
+                },
+            )
+            .map_err(|_| Error::internal())?;
+        sealed.extend_from_slice(&ct);
+        Ok(b64(sealed))
+    }
+    pub fn from_wrapped(encoded: &str, secret: &[u8; 32], context: &str) -> Result<Self> {
+        let sealed = unb64(encoded)?;
+        let (iv, ct) = sealed.split_at_checked(12).ok_or_else(Error::internal)?;
+        let clear = Zeroizing::new(
+            Aes256Gcm::new(secret.into())
+                .decrypt(
+                    &Nonce::from(<[u8; 12]>::try_from(iv).map_err(|_| Error::internal())?),
+                    Payload {
+                        msg: ct,
+                        aad: context.as_bytes(),
+                    },
+                )
+                .map_err(|_| Error::internal())?,
+        );
+        Self::from_pkcs8(&clear)
     }
 }
 #[async_trait]
 impl KeyBackend for SqlBackend {
     async fn save(&self, name: &str, key: &PrivateKey) -> Result<()> {
-        let mut iv = [0; 12];
-        OsRng.fill_bytes(&mut iv);
-        let mut sealed = iv.to_vec();
-        let ct = self
-            .cipher()
-            .encrypt(
-                &Nonce::from(iv),
-                Payload {
-                    msg: key.pkcs8()?.as_bytes(),
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| Error::internal())?;
-        sealed.extend_from_slice(&ct);
+        let sealed = key.wrapped(&self.wrapping_key, name)?;
         sqlx::query("INSERT INTO nuts_key(name,ciphertext) VALUES($1,$2)")
             .bind(name)
-            .bind(b64(sealed))
+            .bind(sealed)
             .execute(self.db.pool())
             .await?;
         Ok(())
@@ -174,20 +195,7 @@ impl KeyBackend for SqlBackend {
             .bind(name)
             .fetch_one(self.db.pool())
             .await?;
-        let sealed = unb64(&encoded)?;
-        let (iv, ct) = sealed.split_at_checked(12).ok_or_else(Error::internal)?;
-        let clear = Zeroizing::new(
-            self.cipher()
-                .decrypt(
-                    &Nonce::from(<[u8; 12]>::try_from(iv).map_err(|_| Error::internal())?),
-                    Payload {
-                        msg: ct,
-                        aad: name.as_bytes(),
-                    },
-                )
-                .map_err(|_| Error::internal())?,
-        );
-        PrivateKey::from_pkcs8(&clear)
+        PrivateKey::from_wrapped(&encoded, &self.wrapping_key, name)
     }
     async fn remove(&self, name: &str) -> Result<()> {
         sqlx::query("DELETE FROM nuts_key WHERE name=$1")

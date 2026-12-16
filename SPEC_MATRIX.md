@@ -25,19 +25,21 @@ The v6.2.23 policy backend is local. The optional Rust extension `policy.url` re
 
 RFC 021 accepts a signed JWT or linked-data VP and both Bearer and DPoP tokens. Remote metadata must match its issuer. Token and policy endpoints must share that origin. The web client authority must match the signing DID. Standard introspection projects mapped fields. Extended introspection returns the signed evidence, as in the pinned node. The server persists only a token hash and its response data. The client's token reuse cache is in memory. Self-attested employee claims from Go use its relative UUID profile. Rust emits absolute IDs for new linked-data employee assertions.
 
+Browser flows use one-use request objects, S256 PKCE, a signed client entity statement and a 60-second authorization session. The user entry route `GET /oauth2/{subjectID}/user` exists outside the OpenAPI paths. A random Secure HttpOnly cookie wraps each ephemeral employee wallet key. SQL holds the ciphertext. The organization presents first and the user wallet follows if requested. The application polls with a separate random session handle. As in Go, pending reads return empty access_token and token_type. The completed response can be read once. Failure redirects contain a general error to avoid leaking upstream responses. Code-based credential requests use the same callback, a signed holder proof and verification before import.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `POST /oauth2/{subjectID}/token` | handleTokenRequest | RFC 021 vp_token-bearer |
-| `GET /oauth2/{subjectID}/authorize` | handleAuthorizeRequest | Pending |
-| `GET /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByGet | Pending |
-| `POST /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByPost | Pending |
-| `GET /oauth2/{subjectID}/callback` | callback | Pending |
+| `POST /oauth2/{subjectID}/token` | handleTokenRequest | RFC 021 vp_token-bearer and S256 authorization code |
+| `GET /oauth2/{subjectID}/authorize` | handleAuthorizeRequest | Signed JAR for organization and employee wallets |
+| `GET /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByGet | One-use request URI |
+| `POST /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByPost | One-use wallet request with nonce |
+| `GET /oauth2/{subjectID}/callback` | callback | Authorization code exchange and application redirect |
 | `GET /oauth2/{subjectID}/presentation_definition` | presentationDefinition | Scope and owner policy |
-| `POST /oauth2/{subjectID}/response` | handleAuthorizeResponse | Pending |
+| `POST /oauth2/{subjectID}/response` | handleAuthorizeResponse | Direct POST with bound nonce, audience and state |
 | `GET /.well-known/oauth-authorization-server/oauth2/{subjectID}` | OAuthAuthorizationServerMetadata | Implemented |
 | `GET /.well-known/openid-configuration/oauth2/{subjectID}` | OpenIDConfiguration | Signed entity statement |
 | `GET /oauth2/{subjectID}/oauth-client` | OAuthClientMetadata | Implemented, Rust software ID |
@@ -63,9 +65,9 @@ RFC 021 accepts a signed JWT or linked-data VP and both Bearer and DPoP tokens. 
 | Method and path | Operation | Coverage |
 |---|---|---|
 | `POST /internal/auth/v2/{subjectID}/request-service-access-token` | requestServiceAccessToken | Bearer, DPoP, signed presentations and client cache |
-| `POST /internal/auth/v2/{subjectID}/request-user-access-token` | requestUserAccessToken | Pending |
-| `POST /internal/auth/v2/{subjectID}/request-credential` | requestOpenid4VCICredentialIssuance | Pending |
-| `GET /internal/auth/v2/accesstoken/{sessionID}` | retrieveAccessToken | Pending |
+| `POST /internal/auth/v2/{subjectID}/request-user-access-token` | requestUserAccessToken | Preauthorized user and ephemeral did:jwk session |
+| `POST /internal/auth/v2/{subjectID}/request-credential` | requestOpenid4VCICredentialIssuance | Experimental PKCE and JWT proof client |
+| `GET /internal/auth/v2/accesstoken/{sessionID}` | retrieveAccessToken | Go runtime pending response and one-use result |
 | `POST /internal/auth/v2/accesstoken/introspect` | introspectAccessToken | RFC 7662 with projected claims |
 | `POST /internal/auth/v2/accesstoken/introspect_extended` | introspectAccessTokenExtended | Presentation definitions, submissions and proofs |
 | `POST /internal/auth/v2/dpop/{kid}` | createDPoPProof | Implemented |
@@ -204,7 +206,7 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | Option | Coverage |
 |---|---|
 | `auth.accesstokenlifespan` | v1 only, v2 tokens use the fixed 900 seconds |
-| `auth.authorizationendpoint.enabled` | Pending |
+| `auth.authorizationendpoint.enabled` | Browser endpoints, disabled by default |
 | `auth.clockskew` | Milliseconds, rounded up to seconds, capped at 5 seconds for RFC 021 |
 | `auth.contractvalidators` | Excluded contracts |
 | `auth.http.timeout` | Omitted legacy option |

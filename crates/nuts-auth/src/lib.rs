@@ -2,11 +2,16 @@
 //! IAM for the v6 node. The server and client share the local subject registry
 //! and the guarded HTTP transport. Storage namespaces separate their state.
 mod access;
+mod credential;
+mod jar;
 mod metadata;
 mod policy;
 mod service;
 #[cfg(test)]
 mod tests;
+mod user;
+mod verifier;
+mod wallet;
 
 use axum::{
     Json, Router,
@@ -35,6 +40,7 @@ pub struct Auth(Arc<Inner>);
 struct Inner {
     base: String,
     enabled: bool,
+    strict: bool,
     skew: i64,
     db: Store,
     keys: KeyStore,
@@ -65,6 +71,7 @@ impl Auth {
         Ok(Self(Arc::new(Inner {
             base: config.url().into(),
             enabled: config.flag("auth.authorizationendpoint.enabled"),
+            strict: config.strict(),
             skew: config.integer("auth.clockskew").div_ceil(1000) as i64,
             db,
             vcr,
@@ -90,6 +97,18 @@ impl Auth {
     pub fn internal(&self) -> Router {
         Router::new()
             .route(
+                "/internal/auth/v2/{subject}/request-user-access-token",
+                post(user::request),
+            )
+            .route(
+                "/internal/auth/v2/{subject}/request-credential",
+                post(credential::request),
+            )
+            .route(
+                "/internal/auth/v2/accesstoken/{session}",
+                get(user::retrieve),
+            )
+            .route(
                 "/internal/auth/v2/{subject}/request-service-access-token",
                 post(service::request),
             )
@@ -110,6 +129,14 @@ impl Auth {
     }
     pub fn public(&self) -> Router {
         Router::new()
+            .route("/oauth2/{subject}/authorize", get(wallet::authorize))
+            .route(
+                "/oauth2/{subject}/request.jwt/{id}",
+                get(jar::get).post(jar::post),
+            )
+            .route("/oauth2/{subject}/user", get(user::landing))
+            .route("/oauth2/{subject}/callback", get(user::callback))
+            .route("/oauth2/{subject}/response", post(verifier::response))
             .route(
                 "/.well-known/oauth-authorization-server/oauth2/{subject}",
                 get(metadata::authorization),

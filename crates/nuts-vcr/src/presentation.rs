@@ -86,6 +86,17 @@ impl Vcr {
         credentials: &[Credential],
         options: &Value,
     ) -> Result<Value> {
+        let signer = self.vdr.signer(holder).await?;
+        self.present_with(&signer, credentials, options).await
+    }
+    /// Ephemeral user wallets have a session-scoped signing key.
+    pub async fn present_with(
+        &self,
+        signer: &nuts_vdr::Signer,
+        credentials: &[Credential],
+        options: &Value,
+    ) -> Result<Value> {
+        let holder = signer.did.as_str();
         let created = now();
         let expires = time_field(options, "expires")?;
         if expires.is_some_and(|t| t <= created) || credentials.len() > 32 {
@@ -103,7 +114,6 @@ impl Vcr {
         if format == "ldp_vp" && jwt_credential {
             return Err(mixed());
         }
-        let signer = self.vdr.signer(holder).await?;
         let mut contexts = vec![ld::VC.into()];
         let mut types = vec!["VerifiablePresentation".into()];
         contexts.extend(strings(&options["@context"])?);
@@ -150,7 +160,7 @@ impl Vcr {
                         opts[key] = v.into()
                     }
                 }
-                self.contexts.sign(vp, &signer, opts).await
+                self.contexts.sign(vp, signer, opts).await
             }
             _ => Err(Error::invalid("unsupported presentation format")),
         }

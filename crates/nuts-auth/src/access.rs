@@ -28,7 +28,7 @@ impl Token {
 }
 /// An authenticated, fulfilled presentation exchange, retained for extended
 /// introspection. Ordinary resource servers only receive projected claims.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Evidence {
     pub fields: Value,
     pub definitions: Value,
@@ -246,7 +246,17 @@ pub(super) async fn validate_proof(State(a): State<Auth>, body: Bytes) -> Result
     let request = strict_json(&body)?;
     let valid = async {
         let proof = field(&request, "dpop_proof")?;
-        let mut target = ProofTarget::new(field(&request, "method")?, field(&request, "url")?);
+        // The v6 Nginx module sends Host + URI without a scheme. Its
+        // protected origin is HTTPS. Keep an explicit scheme and port bound.
+        let url = field(&request, "url")?;
+        let absolute;
+        let url = if url.contains("://") {
+            url
+        } else {
+            absolute = format!("https://{}", url.strip_prefix("//").unwrap_or(url));
+            &absolute
+        };
+        let mut target = ProofTarget::new(field(&request, "method")?, url);
         target.thumbprint = Some(field(&request, "thumbprint")?);
         target.access_token = Some(field(&request, "token")?);
         Dpop::verify(&a.0.db, proof, target, a.0.skew).await

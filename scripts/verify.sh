@@ -23,6 +23,8 @@ if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     python3 scripts/vcr.py
     python3 scripts/discovery.py
     python3 scripts/iam.py
+    python3 scripts/openid4vp.py
+    python3 scripts/authorization_code.py
     if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-offer-driver" ]; then
         cargo build --locked -p nuts-node --example offer
         python3 scripts/issuance.py

@@ -24,6 +24,9 @@ def mapping():
         return json.loads((SOURCE/suite/"node-A/presentationexchangemapping.json").read_text())["test"]
     policies={"test":read("rfc021"),"web":read("openid4vp"),"jwt":read("openid4vp")}
     policies["jwt"]["organization"]["format"]={"jwt_vp":{"alg":["ES256"]},"ldp_vc":{"proof_type":["JsonWebSignature2020"]}}
+    policies["two"]=read("openid4vp")
+    policies["two"]["user"]={"id":"user-employee","format":{"jwt_vp":{"alg":["ES256"]},"jwt_vc":{"alg":["ES256"]}},
+                              "input_descriptors":[policies["test"]["organization"]["input_descriptors"][1]]}
     return policies
 
 def policy(directory):
@@ -47,6 +50,8 @@ def check_proof(a,b,res,jkt):
         assert not valid(body|change)
     if a.kind=="rust":
         assert not valid(body|{"url":"https://nodeA:444/resource"})
+        assert not valid(body|{"url":"http://nodeA/resource"})
+        assert valid(proof(b,res,jkt)|{"url":"nodeA/resource"})
         with ThreadPoolExecutor(12) as pool:
             assert sum(pool.map(valid,[body]*12))==1
     else:
