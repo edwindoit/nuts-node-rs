@@ -39,10 +39,18 @@ def resource(node, path, op):
     return path.format(**params)
 
 
+def listener(path):
+    if path == "/status" or path.startswith("/status/"):
+        return "Both"
+    if path in {"/health", "/metrics"} or path.startswith("/internal/"):
+        return "Internal"
+    return "Public"
+
+
 def request(node, method, path, op, operation):
     path=resource(node,path,op)
-    internal = path.startswith(("/internal/", "/metrics", "/health"))
-    call = node.internal if internal else node.public
+    placement = listener(path)
+    call = node.internal if placement == "Internal" else node.public
     body, headers = None, {}
     if method in ("POST", "PUT", "PATCH") or op == "untrustIssuer":
         fields = operation.get("requestBody", {}).get("content", {})
@@ -50,8 +58,12 @@ def request(node, method, path, op, operation):
             body, headers = "", {"Content-Type": "application/x-www-form-urlencoded"}
         else:
             body = {}
-    if internal:
+    if placement == "Internal":
         node.public(path, method, body, headers, status=404)
+    elif placement == "Public":
+        node.internal(path, method, body, headers, status=404)
+    else:
+        node.internal(path, method, body, headers)
     code, headers, data = call(path, method, body, headers, status=None, raw=True)
     media = {k.lower(): v for k, v in headers.items()}.get("content-type", "").split(";")[0]
     shape = "text" if data else None
@@ -93,8 +105,18 @@ def compare(go, rust, storage):
             assert expected == EARLY_REJECTION[op], (op, expected)
             expected = (400, *PROBLEM)
         assert rust[op] == expected, (op, expected, rust[op])
-    print(f"PASS  {storage} {len(go)} pinned HTTP operations, {len(go)-len(EARLY_REJECTION)} matching "
-          f"minimal responses, {len(EARLY_REJECTION)} expected earlier rejections, internal port isolation")
+    if storage:
+        print(f"PASS  {storage} {len(go)} pinned HTTP operations, {len(go)-len(EARLY_REJECTION)} matching "
+              f"minimal responses, {len(EARLY_REJECTION)} expected earlier rejections, both listeners")
+
+
+def sqlite_pair(specs, announce=False):
+    with Node("go").run(prepare=policy) as oracle:
+        go = probe(oracle, specs)
+    with Node("rust").run(prepare=policy) as node:
+        rust = probe(node, specs)
+    compare(go, rust, "SQLite" if announce else None)
+    return go, rust
 
 
 def malformed(specs):
@@ -132,13 +154,17 @@ def malformed(specs):
 def main():
     specs = inventory()
     malformed(specs)
-    with Node("go").run(prepare=policy) as oracle:
-        go = probe(oracle, specs)
-    with Node("rust").run(prepare=policy) as node:
-        compare(go, probe(node, specs), "SQLite")
+    baseline, _ = sqlite_pair(specs, announce=True)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        with database() as dsn:
+            # The pinned Go migrations require the postgres URL scheme.
+            conn = dsn.replace("postgresql://", "postgres://", 1)
+            with Node("go").run("--storage.sql.connection=" + conn, prepare=policy) as oracle:
+                go = probe(oracle, specs)
         with database() as dsn, Node("rust").run("--storage.sql.connection=" + dsn, prepare=policy) as node:
             compare(go, probe(node, specs), "PostgreSQL")
+        for op in go:
+            assert go[op] == baseline[op], (op, go[op], baseline[op])
 
 
 if __name__ == "__main__":

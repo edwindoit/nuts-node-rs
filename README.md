@@ -123,7 +123,7 @@ scripts/integration.sh
 
 The full native test command builds the exact Go reference and the test drivers. It creates a private PostgreSQL cluster on a Unix socket and stops it on exit. Run as an unprivileged user. The [test report](TEST_RESULTS.md) lists the prerequisites, environment variables, test-only trust configuration and suite adaptations.
 
-Regenerate the inventory with `scripts/oracle.sh` and `python3 scripts/matrix.py`. Run `python3 scripts/matrix.py --check` to check for drift. The checkout must be clean and resolve to the pinned commit.
+To regenerate the matrix, run `scripts/oracle.sh`, `cargo build --locked -p nuts-node` and `python3 scripts/matrix.py`. Use `python3 scripts/matrix.py --check` to check for drift. Both commands start temporary Go and Rust nodes for the live status columns. The checkout must be clean and resolve to the pinned commit.
 
 ## License and attribution
 

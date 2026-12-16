@@ -13,7 +13,7 @@ These results apply to the pinned [Nuts Node v6.2.23](https://github.com/nuts-fo
 | Criterion | Ten cases passed. [Benchmarks](BENCHMARKS.md) gives the measured timings |
 | TLS dependency tree | No OpenSSL or native-tls package in the normal workspace dependency graph |
 | Generated inventory | All 105 OpenAPI operations and 105 Go configuration entries classified |
-| Internal and public HTTP | 69 in-scope operations compared against a running Go node on SQLite and PostgreSQL |
+| Internal and public HTTP | 69 in-scope operations compared on both listeners, with both nodes using SQLite and then both using PostgreSQL |
 | CLI and configuration | 44 shared settings with documented normalization and two Rust options. YAML, environment, flags, redaction and cross-client use passed |
 | Invalid HTTP requests | 240 malformed request cases passed without changing application state or terminating either listener |
 
