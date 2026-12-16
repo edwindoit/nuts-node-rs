@@ -248,7 +248,14 @@ impl Vcr {
         for v in values(&p.document["verifiableCredential"]) {
             let c = if v.is_object() && v.get("proof").is_none() && p.document["holder"] == p.holder
             {
-                self.holder_assertion(v, &p.holder, at)?
+                let assertion = self.holder_assertion(v, &p.holder, at)?;
+                if p.raw.is_object()
+                    && !assertion.id.contains(':')
+                    && (!ld::go_employee(v) || p.created.abs_diff(assertion.issued) > 5)
+                {
+                    return Err(invalid());
+                }
+                assertion
             } else {
                 self.verify_credential(v, at).await?
             };

@@ -277,6 +277,21 @@ fn term<'a>(terms: &[&'a Value], key: &str) -> Option<&'a Value> {
 }
 /// Expansion can silently drop unknown JSON properties. Refuse them before
 /// signing and verification, including inside the subject of a credential.
+// The Go wallet generates a relative UUID for an employee assertion. Its
+// normalizer retains only the subject's schema.org data. Constrain every
+// other value to the known profile and never use this ID as an identity.
+pub(crate) fn go_employee(doc: &Value) -> bool {
+    doc.get("proof").is_none()
+        && doc.as_object().is_some_and(|o| o.len() == 6)
+        && doc["@context"] == json!([VC, NUTS])
+        && doc["type"] == json!(["VerifiableCredential", "NutsEmployeeCredential"])
+        && doc["id"]
+            .as_str()
+            .is_some_and(|s| s.len() == 36 && uuid::Uuid::parse_str(s).is_ok())
+        && doc["issuer"].is_string()
+        && doc["issuer"] == doc["credentialSubject"]["id"]
+        && doc["issuanceDate"].is_string()
+}
 fn check_terms<'a>(
     doc: &'a Value,
     documents: &'a Documents,
@@ -339,6 +354,7 @@ fn check_terms<'a>(
             if (key == "id" || def.is_some_and(|v| v["@type"] == "@id"))
                 && item.as_str().is_some_and(|id| !id.contains(':'))
                 && key != "verifiableCredential"
+                && !(key == "id" && go_employee(doc))
             {
                 return Err(invalid());
             }

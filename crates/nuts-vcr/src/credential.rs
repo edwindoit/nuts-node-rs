@@ -386,8 +386,6 @@ impl Vcr {
         }
         Ok(credential)
     }
-    /// The issuer and subject are authenticated by the *enclosing* signed
-    /// presentation. This path is never used for standalone credentials.
     /// Construct a claim to embed in an authenticated holder presentation.
     /// This does not produce an independently verifiable credential.
     pub fn self_attested(
@@ -406,6 +404,33 @@ impl Vcr {
             "issuer":holder,"credentialSubject":subject});
         self.holder_assertion(&raw, holder, issued)
     }
+    /// Prepare a self-attestation supplied by the application's wallet owner.
+    /// The node supplies the issuer, subject and an absolute identifier so
+    /// that all these fields are part of the linked-data proof graph.
+    pub fn self_attest_template(&self, holder: &str, template: &Value) -> Result<Credential> {
+        let mut raw = normalize_subject(template.clone())?;
+        if raw.get("issuer").is_some()
+            || raw["credentialSubject"].get("id").is_some()
+            || !raw["credentialSubject"].is_object()
+            || raw.get("proof").is_some()
+        {
+            return Err(Error::invalid(
+                "self-asserted credentials must omit proof, issuer and credentialSubject.id",
+            ));
+        }
+        let issued = nuts_core::now();
+        raw["issuer"] = holder.into();
+        raw["credentialSubject"]["id"] = holder.into();
+        if raw.get("id").is_none() {
+            raw["id"] = uuid::Uuid::new_v4().urn().to_string().into()
+        }
+        if raw.get("issuanceDate").is_none() {
+            raw["issuanceDate"] = nuts_core::timestamp(issued)?.into()
+        }
+        self.holder_assertion(&raw, holder, issued)
+    }
+    /// The issuer and subject are authenticated by the enclosing signed
+    /// presentation. This path is never used for standalone credentials.
     pub(crate) fn holder_assertion(
         &self,
         raw: &Value,

@@ -9,6 +9,16 @@ api:
   vcr/vcr_v2.yaml#searchVCs: Distributed registry, compact contexts
   vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service binding
   auth/iam.partial.yaml#statusList: Signed StatusList2021
+  auth/iam.partial.yaml#OAuthAuthorizationServerMetadata: Implemented
+  auth/iam.partial.yaml#OpenIDConfiguration: Signed entity statement
+  auth/iam.partial.yaml#OAuthClientMetadata: Implemented, Rust software ID
+  auth/iam.partial.yaml#presentationDefinition: Scope and owner policy
+  auth/iam.partial.yaml#handleTokenRequest: RFC 021 vp_token-bearer
+  auth/v2.yaml#requestServiceAccessToken: Bearer, DPoP, signed presentations and client cache
+  auth/v2.yaml#introspectAccessToken: RFC 7662 with projected claims
+  auth/v2.yaml#introspectAccessTokenExtended: Presentation definitions, submissions and proofs
+  auth/v2.yaml#createDPoPProof: Implemented
+  auth/v2.yaml#validateDPoPProof: Implemented with atomic replay protection
   discovery/server.yaml: Signed registration, retraction, forwarding and deltas
   discovery/v1.yaml: Activation, refresh, revalidation, expiry and search
   vdr/v2.yaml: Implemented, web subjects
@@ -45,6 +55,9 @@ config:
   tls.certheader: Excluded gRPC
   tracing: OTLP HTTP traces
   auth.http.timeout: Omitted legacy option
+  auth.clockskew: Milliseconds, rounded up to seconds, capped at 5 seconds for RFC 021
+  auth.accesstokenlifespan: v1 only, v2 tokens use the fixed 900 seconds
+  policy.directory: Local PEX policy mapping
   network: Excluded DAG
   events: Excluded NATS
   auth.irma: Excluded IRMA

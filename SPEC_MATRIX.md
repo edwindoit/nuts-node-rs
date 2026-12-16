@@ -21,22 +21,26 @@ OpenID4VCI uses the DID's `node-http-services-baseurl` service. There is no cert
 
 Discovery signs JWT presentations, including a self-attested registration credential when selected by the service definition. Servers reject replay even after a replacement. They serve deltas up to 10 MiB per page. Clients authenticate the complete page before updating the database. A failed page keeps the previous cursor for retry. A change of seed causes a full reload. Renewal is scheduled at 45% of the actual presentation lifetime. The client shortens the lifetime to respect the earliest credential expiry. A zero interval disables polling. Positive intervals have a 50 ms lower bound. Search binds up to 32 filters against one credential, treats SQL wildcard characters as literals and limits output to 20 MiB.
 
+The v6.2.23 policy backend is local. The optional Rust extension `policy.url` replaces local policy lookup with a guarded GET carrying a single `scope` query parameter. A 200 response must contain the same wallet owner mapping that would occur under that scope in a policy file. A 404 means unknown scope. Failure never grants access. The client sends no credentials to this endpoint.
+
+RFC 021 accepts a signed JWT or linked-data VP and both Bearer and DPoP tokens. Remote metadata must match its issuer. Token and policy endpoints must share that origin. The web client authority must match the signing DID. Standard introspection projects mapped fields. Extended introspection returns the signed evidence, as in the pinned node. The server persists only a token hash and its response data. The client's token reuse cache is in memory. Self-attested employee claims from Go use its relative UUID profile. Rust emits absolute IDs for new linked-data employee assertions.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `POST /oauth2/{subjectID}/token` | handleTokenRequest | Pending |
+| `POST /oauth2/{subjectID}/token` | handleTokenRequest | RFC 021 vp_token-bearer |
 | `GET /oauth2/{subjectID}/authorize` | handleAuthorizeRequest | Pending |
 | `GET /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByGet | Pending |
 | `POST /oauth2/{subjectID}/request.jwt/{id}` | requestJWTByPost | Pending |
 | `GET /oauth2/{subjectID}/callback` | callback | Pending |
-| `GET /oauth2/{subjectID}/presentation_definition` | presentationDefinition | Pending |
+| `GET /oauth2/{subjectID}/presentation_definition` | presentationDefinition | Scope and owner policy |
 | `POST /oauth2/{subjectID}/response` | handleAuthorizeResponse | Pending |
-| `GET /.well-known/oauth-authorization-server/oauth2/{subjectID}` | OAuthAuthorizationServerMetadata | Pending |
-| `GET /.well-known/openid-configuration/oauth2/{subjectID}` | OpenIDConfiguration | Pending |
-| `GET /oauth2/{subjectID}/oauth-client` | OAuthClientMetadata | Pending |
+| `GET /.well-known/oauth-authorization-server/oauth2/{subjectID}` | OAuthAuthorizationServerMetadata | Implemented |
+| `GET /.well-known/openid-configuration/oauth2/{subjectID}` | OpenIDConfiguration | Signed entity statement |
+| `GET /oauth2/{subjectID}/oauth-client` | OAuthClientMetadata | Implemented, Rust software ID |
 | `GET /statuslist/{did}/{page}` | statusList | Signed StatusList2021 |
 
 ### `auth/v1.yaml`
@@ -58,14 +62,14 @@ Discovery signs JWT presentations, including a self-attested registration creden
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `POST /internal/auth/v2/{subjectID}/request-service-access-token` | requestServiceAccessToken | Pending |
+| `POST /internal/auth/v2/{subjectID}/request-service-access-token` | requestServiceAccessToken | Bearer, DPoP, signed presentations and client cache |
 | `POST /internal/auth/v2/{subjectID}/request-user-access-token` | requestUserAccessToken | Pending |
 | `POST /internal/auth/v2/{subjectID}/request-credential` | requestOpenid4VCICredentialIssuance | Pending |
 | `GET /internal/auth/v2/accesstoken/{sessionID}` | retrieveAccessToken | Pending |
-| `POST /internal/auth/v2/accesstoken/introspect` | introspectAccessToken | Pending |
-| `POST /internal/auth/v2/accesstoken/introspect_extended` | introspectAccessTokenExtended | Pending |
-| `POST /internal/auth/v2/dpop/{kid}` | createDPoPProof | Pending |
-| `POST /internal/auth/v2/dpop/validate` | validateDPoPProof | Pending |
+| `POST /internal/auth/v2/accesstoken/introspect` | introspectAccessToken | RFC 7662 with projected claims |
+| `POST /internal/auth/v2/accesstoken/introspect_extended` | introspectAccessTokenExtended | Presentation definitions, submissions and proofs |
+| `POST /internal/auth/v2/dpop/{kid}` | createDPoPProof | Implemented |
+| `POST /internal/auth/v2/dpop/validate` | validateDPoPProof | Implemented with atomic replay protection |
 
 ### `crypto/v1.yaml`
 
@@ -199,9 +203,9 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 
 | Option | Coverage |
 |---|---|
-| `auth.accesstokenlifespan` | Pending |
+| `auth.accesstokenlifespan` | v1 only, v2 tokens use the fixed 900 seconds |
 | `auth.authorizationendpoint.enabled` | Pending |
-| `auth.clockskew` | Pending |
+| `auth.clockskew` | Milliseconds, rounded up to seconds, capped at 5 seconds for RFC 021 |
 | `auth.contractvalidators` | Excluded contracts |
 | `auth.http.timeout` | Omitted legacy option |
 | `auth.irma.autoupdateschemas` | Excluded IRMA |
@@ -262,7 +266,7 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `pki.denylist.url` | Implemented for signed denylist |
 | `pki.maxupdatefailhours` | Implemented for signed denylist |
 | `pki.softfail` | Implemented for signed denylist |
-| `policy.directory` | Pending |
+| `policy.directory` | Local PEX policy mapping |
 | `storage.bbolt.backup.directory` | Excluded BBolt |
 | `storage.bbolt.backup.interval` | Excluded BBolt |
 | `storage.bbolt.locktimeout` | Excluded BBolt |

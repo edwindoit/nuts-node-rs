@@ -23,6 +23,15 @@ impl<'a> ProofTarget<'a> {
     }
 }
 fn canonical(s: &str) -> Result<Url> {
+    if s.len() > 8192
+        || s.contains('\\')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !s
+            .split_once("://")
+            .is_some_and(|(_, authority)| !authority.starts_with('/'))
+    {
+        return Err(Error::invalid("invalid htu"));
+    }
     let mut url = Url::parse(s)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -47,7 +56,15 @@ impl Dpop {
         }
         let mut jwk = key.public().jwk();
         jwk["alg"] = key.algorithm().name().into();
-        let mut body = json!({"jti":random_token(),"iat":now(),"htu":canonical(t.url)?.as_str(),"htm":t.method});
+        // The Go resource verifier compares the original spelling of the
+        // authority. Preserve it in the signed request target after validation.
+        canonical(t.url)?;
+        let htu = t
+            .url
+            .split(['?', '#'])
+            .next()
+            .ok_or_else(|| Error::invalid("invalid htu"))?;
+        let mut body = json!({"jti":random_token(),"iat":now(),"htu":htu,"htm":t.method});
         if let Some(token) = t.access_token {
             body["ath"] = digest(token).into()
         }
@@ -77,7 +94,7 @@ impl Dpop {
             || jws.header.get("kid").is_some()
             || !matches!(
                 jws.alg()?,
-                "EdDSA" | "ES256" | "ES384" | "PS256" | "PS384" | "PS512"
+                "EdDSA" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512"
             )
         {
             return Err(Error::invalid("invalid DPoP header"));

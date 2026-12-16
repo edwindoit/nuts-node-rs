@@ -2260,6 +2260,26 @@ dependencies = [
 [[package]]
 name = "nuts-auth"
 version = "6.2.23"
+dependencies = [
+ "axum",
+ "bytes",
+ "moka",
+ "nuts-core",
+ "nuts-crypto",
+ "nuts-pki",
+ "nuts-storage",
+ "nuts-vcr",
+ "nuts-vdr",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "nuts-core"
@@ -2372,6 +2392,7 @@ version = "6.2.23"
 dependencies = [
  "anyhow",
  "axum",
+ "nuts-auth",
  "nuts-core",
  "nuts-crypto",
  "nuts-discovery",

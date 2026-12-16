@@ -58,6 +58,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "https://schema.org,https://www.w3.org/2018/credentials/v1,https://w3c-ccg.github.io/lds-jws2020/contexts/lds-jws2020-v1.json,https://w3id.org/vc/status-list/2021/v1",
     ),
     ("policy.directory", "./config/policy"),
+    ("policy.url", ""),
     ("vcr.openid4vci.definitionsdir", ""),
     ("vcr.openid4vci.enabled", "true"),
     ("vcr.openid4vci.timeout", "30s"),

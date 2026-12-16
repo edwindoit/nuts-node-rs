@@ -80,6 +80,7 @@ bs58 = "0.5"
 p521 = { version = "0.13", features = ["ecdsa"] }
 nuts-vcr = { path = "crates/nuts-vcr" }
 nuts-discovery = { path = "crates/nuts-discovery" }
+nuts-auth = { path = "crates/nuts-auth" }
 flate2 = "1"
 regex = "1"
 json-ld = { version = "0.21.4", features = ["serde"] }

@@ -48,10 +48,19 @@ async fn serve(config: Arc<Config>) -> Result<()> {
     let vcr = nuts_vcr::Vcr::new(&config, db.clone(), vdr.clone(), outbound.clone()).await?;
     let discovery =
         nuts_discovery::Discovery::new(&config, db.clone(), vcr.clone(), outbound.clone()).await?;
+    let iam = nuts_auth::Auth::new(
+        &config,
+        db.clone(),
+        vcr.clone(),
+        keys.clone(),
+        outbound.clone(),
+    )
+    .await?;
     let routes = Routes::default()
         .merge(vdr.internal(), vdr.public())
         .merge(vcr.internal(), vcr.public())
         .merge(discovery.internal(), discovery.public())
+        .merge(iam.internal(), iam.public())
         .assemble(config.clone(), db.clone(), keys, pki.clone())
         .await?;
     let stop = CancellationToken::new();

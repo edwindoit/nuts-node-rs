@@ -209,6 +209,70 @@ impl Definition {
             Err(Error::invalid("disallowed VP proof format"))
         }
     }
+    /// Verify a multi-VP submission against one wallet owner. The outer
+    /// descriptor selects a VP and its nested path selects the exact VC.
+    pub fn validate_envelope(
+        &self,
+        proofs: &[Presentation],
+        submission: &Value,
+    ) -> Result<Selection> {
+        if let [proof] = proofs {
+            return self.validate(proof, submission);
+        }
+        let first = proofs.first().ok_or_else(invalid)?;
+        if proofs.len() > 8 || submission["definition_id"] != self.id {
+            return Err(invalid());
+        }
+        field(submission, "id")?;
+        let mut credentials = Vec::new();
+        let mut seen = HashSet::new();
+        let mut source = Vec::new();
+        for (index, proof) in proofs.iter().enumerate() {
+            self.validate_format(proof)?;
+            if proof.holder != first.holder || proof.credentials.is_empty() {
+                return Err(invalid());
+            }
+            for credential in &proof.credentials {
+                if !seen.insert(&credential.id) || credentials.len() >= 64 {
+                    return Err(invalid());
+                }
+                credentials.push(credential.clone());
+                source.push(index);
+            }
+        }
+        let selection = self.select(&credentials)?;
+        let maps = list(submission, "descriptor_map", 64)?;
+        if maps.len() != selection.mapping.len() {
+            return Err(invalid());
+        }
+        let mut ids = HashSet::new();
+        for map in maps {
+            let id = field(map, "id")?;
+            if !ids.insert(id) {
+                return Err(invalid());
+            }
+            let (_, slot) = selection
+                .mapping
+                .iter()
+                .find(|(i, _)| self.descriptors[*i].id == id)
+                .ok_or_else(invalid)?;
+            let pos = selection.indices[*slot];
+            let idx = source[pos];
+            let p = &proofs[idx];
+            let inner = &map["path_nested"];
+            if field(map, "format")? != p.format()
+                || field(map, "path")? != format!("$[{idx}]")
+                || inner.get("path_nested").is_some()
+                || inner.get("id").is_some_and(|v| v != id)
+                || field(inner, "format")? != credentials[pos].format()
+                || Path::parse(field(inner, "path")?)?.find(&p.document)
+                    != Some(&credentials[pos].raw)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(selection)
+    }
     /// Resolve descriptor paths only within the already authenticated envelope.
     /// A valid but unrelated signed credential cannot stand in for its target.
     pub fn validate(&self, p: &Presentation, submission: &Value) -> Result<Selection> {

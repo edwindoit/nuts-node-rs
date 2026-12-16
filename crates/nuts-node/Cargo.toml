@@ -33,3 +33,4 @@ zeroize.workspace = true
 nuts-vdr.workspace = true
 nuts-vcr.workspace = true
 nuts-discovery.workspace = true
+nuts-auth.workspace = true
