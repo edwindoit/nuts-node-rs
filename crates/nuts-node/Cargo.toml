@@ -9,7 +9,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
+mimalloc = { version = "0.1.52", optional = true }
+tikv-jemallocator = { version = "0.8.0", optional = true }
 nuts-core.workspace = true
 nuts-http.workspace = true
 nuts-storage.workspace = true
