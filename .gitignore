@@ -1,0 +1,12 @@
+/target/
+/data/
+/.nuts/
+/bench-results/
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+__pycache__/
+.env
+.DS_Store

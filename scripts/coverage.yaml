@@ -1,0 +1,12 @@
+api:
+  auth/v1.yaml: Excluded legacy auth
+  didman/v1.yaml: Excluded didman
+  network/v1.yaml: Excluded DAG
+  vdr/v1.yaml: Excluded did:nuts
+config:
+  network: Excluded DAG
+  events: Excluded NATS
+  auth.irma: Excluded IRMA
+  auth.contractvalidators: Excluded contracts
+  goldenhammer: Excluded Golden Hammer
+  storage.bbolt: Excluded BBolt
