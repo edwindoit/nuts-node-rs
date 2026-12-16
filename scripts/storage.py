@@ -12,7 +12,7 @@ import tempfile
 from urllib.parse import quote, urlencode
 
 from harness import Node,tls_nodes,REF
-from iam import A,organization,policy,introspect,proof
+from iam import A,F,organization,policy,introspect,proof
 from openid4vp import APP,USER,PENDING,get,params
 from postgres import database
 from vcr import B,KIND,claims,issue,load,verify
@@ -55,7 +55,10 @@ def restart(backend,postgres=False):
         if not postgres:
             with sql(work) as db:
                 records=db.execute("select name,payload from nuts_session").fetchall()
-                assert records and token not in str(records)
+                assert records and token not in str(records) and issuer not in str(records)
+                assert evidence["vps"][0] not in str(records)
+                encrypted=db.execute("select payload from nuts_session where namespace='iam.server'").fetchone()[0]
+                assert isinstance(json.loads(encrypted),str)
                 if backend=="sql":
                     assert db.execute("select count(*) from nuts_key").fetchone()[0] >= 1
         with a.run(*flags,workdir=work):
@@ -72,6 +75,17 @@ def restart(backend,postgres=False):
             assert a.internal(A+"dpop/validate","POST",proof(b,response,projected["cnf"]["jkt"]))["valid"]
             fresh=b.internal(path,"POST",req,{"Cache-Control":"no-cache"})
             assert fresh["access_token"]!=token and introspect(a,fresh["access_token"])["active"]
+        if not postgres:
+            # Even a valid ciphertext from a second grant cannot be substituted.
+            with sql(work) as db:
+                changed=db.execute("update nuts_session set payload=? where namespace='iam.server' and payload<>?",
+                                   (encrypted,encrypted)).rowcount
+                assert changed==1
+                db.commit()
+            with a.run(*flags,workdir=work):
+                assert introspect(a,token)==projected
+                result=a.internal(A+"accesstoken/introspect","POST",urlencode({"token":fresh["access_token"]}),F,status=500)
+                assert "active" not in result and fresh["access_token"] not in str(result)
         if backend=="sql":
             wrapping=Path(work)/"data/crypto/sql.wrapping-key"
             original=wrapping.read_bytes()
@@ -228,14 +242,14 @@ def replicas(postgres):
 
 def browser():
     a,b=Node("rust"),Node("rust")
-    with tls_nodes(a,b),tempfile.TemporaryDirectory() as work,a.run(prepare=policy):
-        def sessions():
-            with sql(work) as db:
+    with tls_nodes(a,b),tempfile.TemporaryDirectory() as work,tempfile.TemporaryDirectory() as server:
+        def sessions(path=work):
+            with sql(path) as db:
                 return {k:json.loads(v) for k,v in db.execute("select namespace,payload from nuts_session")}
-        a.create("as")
         req={"authorization_server":a.identity+"/oauth2/as","scope":"two","preauthorized_user":USER,"redirect_uri":APP}
         flags=["--crypto.storage=sql"]
-        with b.run(*flags,workdir=work):
+        with a.run(*flags,workdir=server,prepare=policy),b.run(*flags,workdir=work):
+            a.create("as")
             organization(b,"app")
             start=b.internal(A+"app/request-user-access-token","POST",req)
             access=A+"accesstoken/"+start["session_id"]
@@ -250,20 +264,33 @@ def browser():
         # Both the authorization request and the employee wallet survive restart.
         with b.run(*flags,workdir=work):
             assert b.internal(access)==PENDING
-            wallet,_=get(a,authorize)
-            callback,_=get(b,wallet,cookie)
-            assert get(b,callback)[0]==APP
+            with a.run(*flags,workdir=server):
+                wallet,_=get(a,authorize)
+                rows=sessions(server)
+                assert isinstance(rows["iam.verifier"],str)
+                assert b.identity not in str(rows)
+            with a.run(*flags,workdir=server):
+                callback,_=get(b,wallet,cookie)
+                rows=sessions(server)
+                assert "iam.verifier" not in rows and isinstance(rows["iam.code"],str)
+                assert all(s not in str(rows) for s in [b.identity,USER["name"],params(callback)["state"],params(callback)["code"]])
+            with a.run(*flags,workdir=server):
+                assert get(b,callback)[0]==APP
+                rows=sessions(server)
+                assert "iam.code" not in rows and isinstance(rows["iam.server"],str)
+                assert USER["name"] not in str(rows)
             rows=sessions()
             assert "iam.client" not in rows and "iam.jar" not in rows
             assert isinstance(rows["iam.result"]["Ready"],str)
-        with b.run(*flags,workdir=work):
+        with a.run(*flags,workdir=server),b.run(*flags,workdir=work):
             result=b.internal(access)
             token=result["access_token"]
             assert token not in str(rows) and start["session_id"] not in str(rows)
-            assert introspect(a,token)["active"]
+            projected=introspect(a,token)
+            assert projected["active"] and projected["employee_name"]==USER["name"]
             assert "iam.result" not in sessions()
             b.internal(access,status=404)
-    print("PASS  encrypted browser session, two client restarts and one-use result")
+    print("PASS  encrypted browser grants and evidence, four server and two client restarts, one-use result")
 
 if __name__=="__main__":
     restart("fs")

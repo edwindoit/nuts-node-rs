@@ -243,6 +243,40 @@ impl Store {
         };
         Ok(result.rows_affected() == 1)
     }
+    /// Exchange a live, expected session for a new single-use handle in
+    /// one statement. A lost race cannot leave an extra grant behind and
+    /// an insertion failure leaves the old handle usable for a retry.
+    pub async fn rotate<T: Serialize>(
+        &self,
+        old: (&str, &str, &T),
+        new: (&str, &str, &T),
+        expires: i64,
+    ) -> Result<bool> {
+        let current = now();
+        if old.1.is_empty()
+            || new.1.is_empty()
+            || expires <= current
+            || (old.0 == new.0 && nuts_core::secret_eq(old.1, new.1))
+        {
+            return Err(Error::invalid("invalid session rotation"));
+        }
+        let result = sqlx::query(
+            "UPDATE nuts_session SET namespace=$1,name=$2,payload=$3,expires_at=$4
+             WHERE namespace=$5 AND name=$6 AND payload=$7 AND expires_at>$8",
+        )
+        .bind(new.0)
+        .bind(digest(new.1))
+        .bind(serde_json::to_string(new.2)?)
+        .bind(expires)
+        .bind(old.0)
+        .bind(digest(old.1))
+        .bind(serde_json::to_string(old.2)?)
+        .bind(current)
+        .execute(&self.pool)
+        .instrument(self.sql_span("UPDATE"))
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
     pub async fn prune(&self) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM nuts_session WHERE expires_at<=$1")
             .bind(now())
@@ -267,6 +301,33 @@ mod tests {
         db.put("config", &key, &2).await.unwrap();
         assert_eq!(db.get::<i32>("config", &key).await.unwrap(), Some(2));
         assert!(db.delete("config", &key).await.unwrap());
+        let next = random_token();
+        let other = random_token();
+        assert!(db.claim("start", &key, "live", now() + 60).await.unwrap());
+        assert!(db.claim("end", &other, "live", now() + 60).await.unwrap());
+        let source = ("start", key.as_str(), &"live");
+        let target = ("end", next.as_str(), &"new");
+        assert!(
+            db.rotate(source, ("end", &other, &"new"), now() + 60)
+                .await
+                .is_err()
+        );
+        assert!(
+            !db.rotate(("start", &key, &"stale"), target, now() + 60)
+                .await
+                .unwrap()
+        );
+        assert!(db.rotate(source, target, now() + 60).await.unwrap());
+        assert!(!db.rotate(source, target, now() + 60).await.unwrap());
+        assert!(db.session::<String>("start", &key).await.unwrap().is_none());
+        assert_eq!(
+            db.take::<String>("end", &next).await.unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            db.take::<String>("end", &other).await.unwrap().as_deref(),
+            Some("live")
+        );
         let mut contenders = tokio::task::JoinSet::new();
         for _ in 0..24 {
             let store = db.clone();

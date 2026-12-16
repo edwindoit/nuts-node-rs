@@ -1,4 +1,4 @@
-use super::{Auth, CACHE_MARGIN, OAuth, OAuthResult, TOKEN_TTL};
+use super::{Auth, CACHE_MARGIN, OAuth, OAuthResult, TOKEN_TTL, sealed::Sealed};
 use axum::{
     Json,
     body::Bytes,
@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use url::form_urlencoded;
 use zeroize::Zeroizing;
+
+const ISSUED: &str = "iam.server";
 
 pub(super) struct Token {
     expires: i64,
@@ -109,9 +111,7 @@ impl Auth {
         let ordinary = serde_json::to_string(&standard)?;
         let full = serde_json::to_string(&extended)?;
         if !self
-            .0
-            .db
-            .claim("iam.server", token, &(expires, &ordinary, &full), expires)
+            .save_sealed(ISSUED, token, &(expires, &ordinary, &full), expires)
             .await?
         {
             return Err(Error::internal());
@@ -142,14 +142,10 @@ impl Auth {
         let record = if let Some(t) = self.0.issued.get(&hash) {
             t
         } else {
-            let Some((expires, regular, full)) = self
-                .0
-                .db
-                .session::<(i64, String, String)>("iam.server", token)
-                .await?
-            else {
+            let Some(record) = self.0.db.session::<Sealed>(ISSUED, token).await? else {
                 return Ok(inactive);
             };
+            let (expires, regular, full): (i64, String, String) = record.open(ISSUED, token)?;
             let t = Arc::new(Token {
                 expires,
                 standard: regular.into(),

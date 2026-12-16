@@ -6,6 +6,7 @@ use super::{
     form,
     jar::{SELF_ISSUED, Verified, query},
     policy::Policy,
+    sealed::Sealed,
     service::{parse_vps, sender_matches},
     string_param,
     user::{FLOW_TTL, browser_enabled},
@@ -21,7 +22,7 @@ use nuts_crypto::strict_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Exchange {
     subject: String,
     client: String,
@@ -113,9 +114,7 @@ impl Auth {
         };
         let state = random_token();
         if !self
-            .0
-            .db
-            .claim(PENDING, &state, &session, now() + FLOW_TTL)
+            .save_sealed(PENDING, &state, &session, now() + FLOW_TTL)
             .await?
         {
             return Err(OAuth::server());
@@ -192,45 +191,54 @@ impl Auth {
         let old = self
             .0
             .db
-            .session::<Exchange>(PENDING, state)
+            .session::<Sealed>(PENDING, state)
             .await?
-            .filter(|s| s.subject == subject)
             .ok_or_else(stale)?;
+        let mut next: Exchange = old.open(PENDING, state)?;
+        if next.subject != subject {
+            return Err(stale());
+        }
         if params.get("error").is_some() {
             if !self.0.db.transition(PENDING, state, &old, None).await? {
                 return Err(stale());
             }
             return Ok(query(
-                &old.redirect,
-                &[("state", &old.client_state), ("error", "access_denied")],
+                &next.redirect,
+                &[("state", &next.client_state), ("error", "access_denied")],
             )?);
         }
-        let mut next = old.clone();
         self.accept_presentation(&mut next, params).await?;
-        if old.owner == "organization" && old.evidence.definitions.get("user").is_some() {
+        if next.owner == "organization" && next.evidence.definitions.get("user").is_some() {
             next.owner = "user".into();
             next.nonce = random_token();
             if !self
                 .0
                 .db
-                .transition(PENDING, state, &old, Some(&next))
+                .transition(
+                    PENDING,
+                    state,
+                    &old,
+                    Some(&Sealed::new(PENDING, state, &next)?),
+                )
                 .await?
             {
                 return Err(stale());
             }
             return self.challenge(state, &next, &Value::Null).await;
         }
-        if !self.0.db.transition(PENDING, state, &old, None).await? {
-            return Err(stale());
-        }
         let code = random_token();
+        let grant = Sealed::new(CODES, &code, &next)?;
         if !self
             .0
             .db
-            .claim(CODES, &code, &next, now() + FLOW_TTL)
+            .rotate(
+                (PENDING, state, &old),
+                (CODES, &code, &grant),
+                now() + FLOW_TTL,
+            )
             .await?
         {
-            return Err(OAuth::server());
+            return Err(stale());
         }
         Ok(query(
             &next.redirect,
@@ -246,9 +254,7 @@ impl Auth {
         let code = field(params, "code")?;
         let invalid = || OAuth::new("invalid_grant", "invalid authorization code");
         let s = self
-            .0
-            .db
-            .take::<Exchange>(CODES, code)
+            .take_sealed::<Exchange>(CODES, code)
             .await?
             .filter(|s| s.subject == subject)
             .ok_or_else(invalid)?;
