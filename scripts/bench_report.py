@@ -1,140 +1,275 @@
 #!/usr/bin/env python3
-"""Summarize measured trials. No modeled or extrapolated results."""
-from pathlib import Path
+"""Collect the release measurements or regenerate the report without running a benchmark."""
 import argparse
 import json
+import math
 import os
-from statistics import median
+from pathlib import Path
+import re
+from statistics import geometric_mean, median
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 OPERATIONS = {
-    "status":"Status",
-    "did_web":"Local did:web",
-    "introspect":"Active token",
-    "jwt_vc":"Verify JWT VC",
-    "ldp_vc":"Verify JSON-LD VC",
-    "s2s":"New service token",
+    "status": "Status",
+    "did_web": "Local did:web",
+    "introspect": "Active token",
+    "jwt_vc": "Verify JWT VC",
+    "ldp_vc": "Verify JSON-LD VC",
+    "s2s": "New service token",
 }
 CASES = {
-    "JWS/EdDSA":"Ed25519",
-    "JWS/ES256":"P-256",
-    "JWS/ES384":"P-384",
-    "JWS/PS256":"RSA-3072 PSS",
-    "PEX/match":"PEX match",
-    "PEX/miss":"PEX miss",
-    "PEX/select":"PEX selection and claims",
-    "RFC7662/standard":"Cached standard response",
-    "RFC7662/extended":"Cached extended response",
-    "RFC7662/unknown_sqlite":"Unknown token, in-memory SQLite",
+    "JWS/EdDSA": "Ed25519",
+    "JWS/ES256": "P-256",
+    "JWS/ES384": "P-384",
+    "JWS/PS256": "RSA-3072 PSS",
+    "PEX/match": "PEX match",
+    "PEX/miss": "PEX miss",
+    "PEX/select": "PEX selection and claims",
+    "RFC7662/standard": "Standard introspection",
+    "RFC7662/extended": "Extended introspection",
+    "RFC7662/unknown_sqlite": "Unknown token",
 }
-KINDS = ("go","rust")
+JSON_CASES = {"vp": "JWT presentation claims", "extended": "Extended introspection"}
+SERVERS = {"go": "Go v6.2.23", "r1": "Rust R1", "r2": "Rust R2 turbo"}
+ALLOCATORS = {"native": "System", "mimalloc": "mimalloc", "jemalloc": "jemalloc"}
 
-def criterion():
-    root=Path(os.environ.get("CARGO_TARGET_DIR",ROOT/"target"))/"criterion"
-    out={}
-    for name in CASES:
-        results=json.loads((root/name/"new/estimates.json").read_text())
-        data=results["slope"] or results["mean"]
-        assert data["confidence_interval"]["confidence_level"]==0.95
-        out[name]=data
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+
+
+def criterion(simd=False):
+    root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT/"target"))/"criterion"
+    names = list(CASES)
+    if simd:
+        names.extend(f"JSON/{kind}_{case}" for case in JSON_CASES for kind in ("serde", "simd"))
+    out = {}
+    for name in names:
+        results = read(root/name/"new/estimates.json")
+        data = results["slope"] or results["mean"]
+        assert data["confidence_interval"]["confidence_level"] == 0.95
+        out[name] = data
     return out
 
+
+def go_benchmarks(path):
+    text = path.read_text()
+    assert "\nPASS\n" in text and "FAIL" not in text
+    out = {}
+    for name, count, ns in re.findall(
+        r"^BenchmarkNuts(?:Policy/)?([\w/]+)-\d+\s+(\d+)\s+([\d.]+) ns/op", text, re.M
+    ):
+        out.setdefault(name, []).append({"iterations": int(count), "ns": float(ns)})
+    assert set(out) == {name.replace("unknown_sqlite", "unknown_memory") for name in CASES}
+    assert all(len(trials) == 3 for trials in out.values())
+    return out
+
+
+def collect(folder, allocator):
+    return {
+        "http": read(folder/"http.json"),
+        "r1_commit": subprocess.check_output(
+            ["git", "rev-parse", "v6.2.23-r1^{commit}"], cwd=ROOT, text=True
+        ).strip(),
+        "allocator": allocator,
+        "ablation": {name: read(folder/f"{name}.json") for name in ("build", "paths", "pgo")},
+        "go_benchmarks": go_benchmarks(folder/"go.txt"),
+        "criterion_ns": {key: read(folder/f"criterion-{key}.json") for key in ("r1", "r2")},
+    }
+
+
+def check_run(run, labels):
+    assert set(run["runs"]) == set(run["startup"]) == set(run["sha256"]) == set(labels)
+    assert (run["connections"], run["warmup_ms"], run["measure_ms"]) == (12, 1000, 5000)
+    for label in labels:
+        assert len(run["runs"][label]) == 5 and len(run["startup"][label]) == 21
+        for trial in run["runs"][label]:
+            assert set(trial) == set(OPERATIONS)
+            for s in trial.values():
+                assert 0 < s["p50_us"] <= s["p99_us"] < 1_000_000 and s["count"] > 0
+                assert s["seconds"] >= run["measure_ms"]/1000
+                assert math.isclose(s["rps"], s["count"]/s["seconds"], rel_tol=0.000002)
+
+
+def validate(data):
+    http, ab = data["http"], data["ablation"]
+    check_run(http, SERVERS)
+    check_run(ab["build"], ["r1", "fat", *ALLOCATORS])
+    check_run(ab["paths"], ["base", "ld", "shared", "grouped", "simd"])
+    check_run(ab["pgo"], ["plain", "pgo"])
+    for run in ab.values():
+        for key in ("spec", "go_commit", "rust_version", "go_version", "cpu", "platform", "logical_cpu"):
+            assert run[key] == http[key], key
+    assert ab["build"]["sha256"]["r1"] == http["sha256"]["r1"]
+    assert ab["build"]["sha256"][data["allocator"]] == ab["paths"]["sha256"]["base"]
+    assert ab["paths"]["sha256"]["simd"] == ab["pgo"]["sha256"]["plain"]
+    assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
+    for release in ("r1", "r2"):
+        for case in CASES:
+            assert data["criterion_ns"][release][case]["point_estimate"] > 0
+
+
+def metric(run, variant, name, key="rps"):
+    return median(trial[name][key] for trial in run["runs"][variant])
+
+
+def requests(run):
+    return sum(s["count"] for trials in run["runs"].values() for t in trials for s in t.values())
+
+
+def memory(run, label):
+    ready = median(s["rss_kib"] for s in run["startup"][label])
+    loaded = median(max(s["rss_kib"] for s in t.values()) for t in run["runs"][label])
+    return ready/1024, loaded/1024
+
+
+def ablations(data):
+    ab = data["ablation"]
+    for label, run, before, after in [
+        ("Fat LTO profile", "build", "r1", "fat"),
+        ("Native CPU", "build", "fat", "native"),
+        ("mimalloc", "build", "native", "mimalloc"),
+        ("jemalloc", "build", "native", "jemalloc"),
+        ("JSON-LD digest reuse", "paths", "base", "ld"),
+        ("Shared router state", "paths", "ld", "shared"),
+        ("SQLite group commit", "paths", "shared", "grouped"),
+        ("SIMD encoding", "paths", "grouped", "simd"),
+        ("PGO", "pgo", "plain", "pgo"),
+    ]:
+        ratios = [metric(ab[run], after, op)/metric(ab[run], before, op) for op in OPERATIONS]
+        yield [label, *(f"{value-1:+.1%}" for value in ratios + [geometric_mean(ratios)])]
+
+
+def table(columns, rows):
+    def row(items):
+        return "| " + " | ".join(items) + " |"
+    return [row(columns), "|---|" + "---:|"*(len(columns)-1), *map(row, rows), ""]
+
+
 def report(data):
-    http=data["http"]
-    ct=data["criterion_ns"]
-    startup=http["startup"]
-    trials=http["runs"]
-    assert len(trials["go"])==len(trials["rust"]) and len(startup["go"])==len(startup["rust"])
-    assert all(set(t)==set(OPERATIONS) for kind in KINDS for t in trials[kind])
-    total=sum(sample["count"] for kind in KINDS for t in trials[kind] for sample in t.values())
-    slow=sum(sample["over_1s"] for kind in KINDS for t in trials[kind] for sample in t.values())
-    rows=["# Benchmarks", "",
-          f"These measurements compare upstream `{http['spec']}` at `{http['go_commit'][:12]}` with the Rust release at `{http['rust_commit'][:12]}`.",
-          "The two server processes ran separately. The client and server shared one machine.",
-          f"The client checked {total:,} measured responses for HTTP 200 and a workload-specific value. A failed check stops the run.",
-          "", "## HTTP results","",
-          "Each cell is the median of the per-trial results. Latencies are in microseconds. The ratio divides Rust throughput by Go throughput.",
-          "",
-          "| Request | Go req/s | Rust req/s | Ratio | Go p50 | Rust p50 | Go p99 | Rust p99 |",
-          "|---|---:|---:|---:|---:|---:|---:|---:|"]
-    for name,title in OPERATIONS.items():
-        def med(kind,value):
-            return median(t[name][value] for t in trials[kind])
-        go,rust=(med(k,"rps") for k in KINDS)
-        lat=" | ".join(f"{med(k,v):,.0f}" for v in ("p50_us","p99_us") for k in KINDS)
-        rows.append(f"| {title} | {go:,.0f} | {rust:,.0f} | {rust/go:.2f}× | {lat} |")
-    rows.extend(["", "## Variation across runs", "",
-        "These are the smallest and largest observations across the trials. The request counts exclude warm-up. The p99 columns give the range of the per-trial percentiles in microseconds.", "",
-        "| Request | Go requests | Rust requests | Go req/s | Rust req/s | Go p99 | Rust p99 |",
-        "|---|---:|---:|---:|---:|---:|---:|"])
-    for name,title in OPERATIONS.items():
-        def span(kind,key):
-            values=[t[name][key] for t in trials[kind]]
-            return f"{min(values):,.0f}–{max(values):,.0f}"
-        counts=[f"{sum(t[name]['count'] for t in trials[kind]):,}" for kind in KINDS]
-        ranges=[span(kind,key) for key in ("rps","p99_us") for kind in KINDS]
-        rows.append("| "+" | ".join([title,*counts,*ranges])+" |")
-    rows.extend(["","## Startup and resident memory","",
-        "| Server | Median startup, ms | Startup range, ms | Ready RSS, MiB | Loaded RSS, MiB |",
-        "|---|---:|---:|---:|---:|"])
-    for kind in KINDS:
-        times=[s["ms"] for s in startup[kind]]
-        rss=median(s["rss_kib"] for s in startup[kind])/1024
-        loaded=median(max(s["rss_kib"] for s in t.values()) for t in trials[kind])/1024
-        rows.append(f"| {kind.capitalize()} | {median(times):.1f} | {min(times):.1f}–{max(times):.1f} | {rss:.1f} | {loaded:.1f} |")
-    rows.extend(["",
-        f"Startup spans process launch through the first successful internal `/status` check. The harness used {len(startup['go'])} launches per server and polled at two-millisecond intervals after connection errors. Both binaries ran once before recording. Each launch used a new data directory and database.",
-        "",
-        "Ready RSS is the median server resident set at readiness. Loaded RSS is the median of each trial's largest post-workload sample. The samples use `ps` and exclude the client. A transient memory peak between samples can be higher.",
-        "", "## Rust microbenchmarks", "",
-        "Criterion used 80 samples, a two-second warm-up and a five-second measurement target per case. Times include function calls and exclude test setup. The interval is Criterion's 95% confidence interval for the estimate.",
-        "", "| Operation | Time | Interval |","|---|---:|---:|"])
-    for name,title in CASES.items():
-        sample=ct[name]
-        point=sample["point_estimate"]
-        low=sample["confidence_interval"]["lower_bound"]
-        high=sample["confidence_interval"]["upper_bound"]
-        scale,unit=(1000,"µs") if point>=1000 else (1,"ns")
-        rows.append(f"| {title} | {point/scale:.2f} {unit} | {low/scale:.2f}–{high/scale:.2f} {unit} |")
-    rows.extend(["",
-        "JWS tests parse a compact token, verify the signature against a loaded public key and decode claims. PEX uses a compiled policy with three fields. The matching wallet has two signed credentials. The first fails the city filter. The miss case tests that credential alone. The cached token comes from the actual RFC 021 endpoint. For the SQL miss, each run reuses one randomly generated unknown token of the correct length.",
-        "", "## Method and limits","",
-        f"- {http.get('cpu','CPU')}, {http['logical_cpu']} logical CPUs, {http.get('memory_bytes',0)/2**30:.0f} GiB RAM. {http['platform']}.",
-        f"- `{http['go_version']}` with the pinned Dockerfile flags and no overlay. `{http['rust_version']}` with the workspace release profile.",
-        "- Both servers used the same policy, filesystem keys, SQLite, development mode, two listeners and no internal bearer middleware. Both nodes used `http.log=nothing` and `verbosity=warn`. The processes wrote output to the null device. Rust still formatted internal audit events.",
-        "- The programs used their respective default session backends. Go keeps tokens and nonces in memory. Rust writes replay markers and encrypted token records to SQLite and caches introspection responses in memory. Both programs used SQLite for identity and credential data. Go also starts legacy components in its normal server process.",
-        f"- {len(trials['go'])} trials per server with alternating server order and rotating read workload order. Each workload used {http['connections']} persistent HTTP/1.1 connections on loopback. Each connection had one outstanding request. Warm-up lasted {http['warmup_ms']/1000:g} s. Measurement lasted {http['measure_ms']/1000:g} s plus drain time.",
-        "- Status and DID reads used the public listener. The internal listener received RFC 7662 introspection of a real DPoP-bound service token and verification of two locally issued organization credentials. Credential checks used the node's own DID and no status list. No external network or TLS cost is included.",
-        "- The final workload in each trial requested a new DPoP-bound token with `Cache-Control: no-cache`. Two local subjects acted as the client and authorization server. The flow includes HTTP metadata and policy lookup subject to caching, wallet selection, a signed JWT presentation, verification, nonce storage and issuance. The client parsed each grant and checked that every access token was distinct, including during warm-up.",
-        f"- Time covers writing the request through reading and checking the body. Histograms round up to one microsecond. There were {slow:,} samples at or above the one-second bucket. An out-of-range p99 stops the client.",
-        "- This closed-loop load includes client costs. It measures latency under fixed concurrency and can understate queuing delays under sustained overload. These figures cannot predict performance on a remote network, a PostgreSQL deployment or another machine.",
+    validate(data)
+    run = data["http"]
+    ct = data["criterion_ns"]
+    alloc = data["ablation"]["build"]
+    winner = ALLOCATORS[data["allocator"]]
+    total = requests(run)
+    slow = sum(s["over_1s"] for trials in run["runs"].values() for t in trials for s in t.values())
+    out = ["# Nuts v6.2.23 performance", "",
+           f"Go at `{run['go_commit'][:12]}`, Rust R1 at `{data['r1_commit'][:12]}` and Rust R2 built from `{run['rust_commit'][:12]}` ran on the same host, one server at a time.",
+           f"The client checked **{total:,} responses** in the three-way run, excluding warm-up. It rejected any wrong status, missing response marker or repeated service token. {slow:,} responses reached the one-second histogram bucket.",
+           "", "## Throughput", "",
+           "Values are medians of five trials in requests per second. Ratios divide the two medians.", ""]
+    rows = []
+    for op, title in OPERATIONS.items():
+        go, r1, r2 = (metric(run, k, op) for k in SERVERS)
+        rows.append([title, f"{go:,.0f}", f"{r1:,.0f}", f"{r2:,.0f}", f"{r2/go:.2f}×", f"{r2/r1:.2f}×"])
+    out += table(["Request", "Go", "R1", "R2", "R2 / Go", "R2 / R1"], rows)
+    out += ["## Latency", "", "Microseconds, median of the five trial percentiles. Lower is better.", ""]
+    out += table(["Request", "Go p50", "R1 p50", "R2 p50", "Go p99", "R1 p99", "R2 p99"],
+                 ([title, *(f"{metric(run, k, op, m):,.0f}" for m in ("p50_us", "p99_us") for k in SERVERS)]
+                  for op, title in OPERATIONS.items()))
+    out += ["## Startup and resident memory", ""]
+    rows = []
+    for k, title in SERVERS.items():
+        times = [s["ms"] for s in run["startup"][k]]
+        ready, loaded = memory(run, k)
+        rows.append([title, f"{median(times):.1f}", f"{min(times):.1f}–{max(times):.1f}", f"{ready:.1f}", f"{loaded:.1f}",
+                     f"{run['binary_bytes'][k]/2**20:.1f}"])
+    out += table(["Server", "Startup ms", "Range ms", "Ready RSS MiB", "Loaded RSS MiB", "Binary MiB"], rows)
+    out += [
+        "Each binary ran once before 21 timed launches. Startup ends at the first successful internal `/status` response. The harness polls every 2 ms after connection errors and uses a new database for every launch.",
+        "Ready RSS is the median at readiness. Loaded RSS is the median of the largest server RSS sample in each trial. The harness samples with `ps` after each workload, so it can miss peaks. Client memory is excluded.",
+        "", "## What changed throughput", "",
+        "Each row compares two builds in the same run. Positive values mean more requests per second. The last column gives the geometric mean of the six ratios with equal weight. Small differences can be noise.", ""]
+    out += table(["Change", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Mean"], ablations(data))
+    out += [
+        "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes then accumulate on the selected allocator. PGO compares the final code with and without profile feedback.",
+        "", "### Allocators", "",
+        f"Turbo uses **{winner}**. Each request cell gives requests per second and p99 in microseconds. The two memory columns use MiB.", ""]
+    rows = []
+    for k, title in ALLOCATORS.items():
+        ready, loaded = memory(alloc, k)
+        pairs = [f"{metric(alloc,k,op):,.0f} / {metric(alloc,k,op,'p99_us'):,.0f}" for op in OPERATIONS]
+        rows.append([title, *pairs, f"{ready:.1f}", f"{loaded:.1f}"])
+    out += table(["Allocator", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Ready", "Loaded"], rows)
+    out += ["### Encoder on real protocol values", "",
+            "Criterion measures both encoders on the same decoded objects in the R2 executable. Each pair must produce identical bytes. Times are in nanoseconds.", ""]
+    rows = []
+    for key, title in JSON_CASES.items():
+        before, after = (ct["r2"][f"JSON/{name}_{key}"]["point_estimate"] for name in ("serde", "simd"))
+        rows.append([title, f"{before:,.1f}", f"{after:,.1f}", f"{before/after:.2f}×"])
+    out += table(["Value", "serde_json", "sonic-rs", "Speedup"], rows)
+    out += ["## Microbenchmarks", "",
+            "Go uses the median of three five-second `testing.B` runs. Rust uses Criterion with 80 samples, a two-second warm-up and a five-second measurement target. Brackets give Criterion’s 95% confidence intervals. Fixture generation is outside the timed loops.", ""]
+    rows = []
+    for name, title in CASES.items():
+        scale, unit = (1000, "µs") if name.startswith("JWS/") or "unknown" in name else (1, "ns")
+        go = median(s["ns"] for s in data["go_benchmarks"][name.replace("unknown_sqlite", "unknown_memory")])
+        cells = [f"{title} ({unit})", f"{go/scale:,.2f}"]
+        for k in ("r1", "r2"):
+            s = ct[k][name]
+            ci = s["confidence_interval"]
+            cells.append(f"{s['point_estimate']/scale:,.2f} [{ci['lower_bound']/scale:,.2f}–{ci['upper_bound']/scale:,.2f}]")
+        rows.append(cells)
+    out += table(["Operation", "Go", "R1", "R2"], rows)
+    out += [
+        "- JWS parses a signed compact token, verifies against a loaded public key and decodes claims. Clock checks are outside the timed operation.",
+        "- Presentation Exchange uses a parsed three-field policy and two signed credentials. The first fails the city constraint. The miss checks only that credential. Go’s match also constructs descriptor mappings.",
+        "- Both introspection cases return serialized responses. The Go test seeds the real in-memory session store with a signed presentation. Rust obtains a token from the RFC 021 handler and uses a cache of encoded responses. A miss queries Go memory or Rust in-memory SQLite. The implementations do different work, so use HTTP for the end-to-end comparison.",
+        "", "## Variation", "",
+        "Minimum and maximum requests per second across the five trials. Raw timings, response counts, latency percentiles and hashes are in [measurements-r2.json](benchmarks/measurements-r2.json).", ""]
+    rows = []
+    for op, title in OPERATIONS.items():
+        spans = []
+        for k in SERVERS:
+            rates = [trial[op]["rps"] for trial in run["runs"][k]]
+            spans.append(f"{min(rates):,.0f}–{max(rates):,.0f}")
+        rows.append([title, *spans])
+    out += table(["Request", "Go", "R1", "R2"], rows)
+    out += [
+        "## Method and limits", "",
+        f"- {run['cpu']}, {run['logical_cpu']} logical CPUs, {run['memory_bytes']/2**30:.0f} GiB RAM. {run['platform']}. `{run['go_version']}`. `{run['rust_version']}`.",
+        "- Each trial rotates server order and read order. The Go client uses 12 persistent HTTP/1.1 connections on loopback with one request in flight per connection. It warms up for one second, measures for five seconds and drains outstanding requests. Timing includes response validation. Histograms round up to one microsecond.",
+        "- The servers use development mode, two listeners, filesystem keys, SQLite, the same policy and no internal bearer middleware. HTTP logging is off, verbosity is warn and output goes to the null device. Rust still formats internal audit events.",
+        "- Go uses memory for tokens and nonces. Rust persists hashed replay markers and encrypted token records. Concurrent SQLite claims can share a durable commit. PostgreSQL correctness was tested separately.",
+        "- Status and DID use the public listener. The internal listener handles introspection of a real DPoP token and repeated verification of two organization credentials without status lists. The DID is local. The JSON-LD result measures a warm normalization cache. A new document must still expand and normalize its graph.",
+        "- The last workload requests fresh DPoP-bound service tokens with `Cache-Control: no-cache`. It includes wallet selection, a signed JWT presentation with linked-data evidence, proof verification, replay storage and issuance. The client checks every grant for uniqueness, including warm-up.",
+        "- Client and server share the host. This closed-loop benchmark cannot predict queueing under open-loop overload, remote network latency, TLS overhead or PostgreSQL performance.",
         "", "## Reproduction", "",
-        "From the repository root, build the pinned Go program and Rust release. The microbenchmark needs a Rust toolchain. The HTTP harness also needs Python 3.11 or later and Go. Raw trials, binary SHA-256 digests and Criterion estimates are in [measurements.json](benchmarks/measurements.json). To regenerate this document from those measurements alone, run `python3 scripts/bench_report.py --replay`.",
-        "", "```sh",
-        "scripts/oracle.sh",
-        "cargo build --locked --release -p nuts-node",
-        "cargo bench --locked -p nuts-auth --bench hot_paths -- --noplot",
-        "python3 scripts/benchmark.py",
-        "python3 scripts/bench_report.py",
-        "```"])
-    return "\n".join(rows)+"\n"
+        "Use [the build and measurement instructions](README.md#turbo-performance). The Go HTTP server uses the pinned source without an overlay. Only the Go microbenchmarks add a test file to the IAM package.",
+        "Run `python3 scripts/bench_report.py --replay` to regenerate this file. The [archived R1 measurements](benchmarks/measurements-r1.json) are separate from the R1 rerun above.",
+    ]
+    return "\n".join(out) + "\n"
+
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--http",type=Path,default=ROOT/"bench-results/http.json")
-    parser.add_argument("--replay",action="store_true",help="render only from the saved measurements")
-    parser.add_argument("--root",type=Path,default=ROOT)
-    options=parser.parse_args()
-    saved=options.root/"benchmarks/measurements.json"
-    if options.replay:
-        data=json.loads(saved.read_text())
-    else:
-        data={"http":json.loads(options.http.read_text()),"criterion_ns":criterion()}
-    text=report(data)
-    saved.parent.mkdir(parents=True,exist_ok=True)
-    if not options.replay:
-        saved.write_text(json.dumps(data,indent=2)+"\n")
-    (options.root/"BENCHMARKS.md").write_text(text)
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--replay", action="store_true")
+    action.add_argument("--save-criterion", type=Path)
+    action.add_argument("--results", type=Path)
+    parser.add_argument("--simd", action="store_true", help="include the R2 encoder cases")
+    parser.add_argument("--allocator", choices=ALLOCATORS, default="mimalloc")
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("report validation requires Python assertions")
+    if args.save_criterion:
+        save(args.save_criterion, criterion(args.simd))
+        return
+    saved = args.root/"benchmarks/measurements-r2.json"
+    data = read(saved) if args.replay else collect(args.results, args.allocator)
+    text = report(data)
+    if not args.replay:
+        save(saved, data)
+    (args.root/"BENCHMARKS.md").write_text(text)
 
-if __name__=="__main__":
+
+if __name__ == "__main__":
     main()

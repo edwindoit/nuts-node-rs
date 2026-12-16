@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Full release comparison. Historical sources come from git archive, so this
+# never switches the working tree or changes the pinned Go checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p "${CARGO_TARGET_DIR:-target}"
+export CARGO_TARGET_DIR
+CARGO_TARGET_DIR=$(cd "${CARGO_TARGET_DIR:-target}" && pwd)
+host=$(rustc -vV | sed -n 's/^host: //p')
+out=${NUTS_BENCH_DIR:-$CARGO_TARGET_DIR/release-bench}
+mkdir -p "$out/bin"
+out=$(cd "$out" && pwd)
+bin="$out/bin"
+work=$(mktemp -d "$out/source.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS NUTS_PROFILE_USE NUTS_PROFILE_GENERATE NUTS_TURBO_OUT
+export NUTS_ALLOCATOR=${NUTS_ALLOCATOR:-mimalloc}
+export NUTS_CPU=native
+case "$NUTS_ALLOCATOR" in
+    system) base=native ;;
+    mimalloc|jemalloc) base=$NUTS_ALLOCATOR ;;
+    *) echo "Invalid allocator" >&2; exit 2 ;;
+esac
+
+snapshot() {
+    mkdir "$work/$1"
+    git archive "$2" | tar -xf - -C "$work/$1"
+}
+
+build_comparison() {
+    scripts/oracle.sh
+    snapshot r1 v6.2.23-r1
+    (
+        cd "$work/r1"
+        cargo build --locked --release -p nuts-node
+        cp "$CARGO_TARGET_DIR/release/nuts-node" "$bin/r1"
+        cargo bench --locked -p nuts-auth --bench hot_paths -- --noplot
+    )
+    python3 scripts/bench_report.py --save-criterion "$out/criterion-r1.json"
+    snapshot profile 2baad01ed6f6
+    (
+        cd "$work/profile"
+        for variant in fat native mimalloc jemalloc; do
+            features=""
+            case "$variant" in
+                native) export RUSTFLAGS="-C target-cpu=native" ;;
+                mimalloc|jemalloc) features="alloc-$variant" ;;
+            esac
+            cargo build --locked --target "$host" --profile turbo -p nuts-node --bin nuts-node --features "$features"
+            cp "$CARGO_TARGET_DIR/$host/turbo/nuts-node" "$bin/$variant"
+        done
+    )
+    python3 scripts/benchmark.py --no-go --out "$out/build.json" \
+        --rust "r1=$bin/r1" --rust "fat=$bin/fat" --rust "native=$bin/native" \
+        --rust "mimalloc=$bin/mimalloc" --rust "jemalloc=$bin/jemalloc"
+    scripts/bench-go.sh | tee "$out/go.txt"
+}
+
+path_comparison() {
+    snapshot ld a81a08dedcd2
+    snapshot shared 9ebc585be3a5
+    for variant in ld shared; do
+        NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/$variant" "$work/$variant/scripts/build-turbo.sh"
+    done
+    NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/grouped" scripts/build-turbo.sh
+    NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/simd" scripts/build-turbo.sh
+    python3 scripts/benchmark.py --no-go --out "$out/paths.json" \
+        --rust "base=$bin/$base" --rust "ld=$bin/ld" --rust "shared=$bin/shared" \
+        --rust "grouped=$bin/grouped" --rust "simd=$bin/simd"
+}
+
+final_comparison() {
+    export NUTS_SIMD_JSON=1
+    scripts/build-pgo.sh
+    turbo="$CARGO_TARGET_DIR/turbo/bin/nuts-node"
+    profile=$(cat "$CARGO_TARGET_DIR/turbo/profile-path")
+    NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh bench
+    python3 scripts/bench_report.py --save-criterion "$out/criterion-r2.json" --simd
+    python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/simd" --rust "pgo=$turbo"
+    python3 scripts/benchmark.py --out "$out/http.json" --rust "r1=$bin/r1" --rust "r2=$turbo"
+    python3 scripts/bench_report.py --results "$out" --allocator "$base"
+}
+
+case ${1:-all} in
+    build) build_comparison ;;
+    paths) path_comparison ;;
+    final) final_comparison ;;
+    all) build_comparison; path_comparison; final_comparison ;;
+    *) echo "Usage: $0 [all|build|paths|final]" >&2; exit 2 ;;
+esac

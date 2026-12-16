@@ -86,10 +86,10 @@ def order(names,i):
     return names[offset:]+names[:offset]
 
 def run(args,dest):
-    if "go" in args.binaries:
-        assert text("git","rev-parse","HEAD",cwd=REF)==PIN
-        assert text("git","rev-parse","v6.2.23^{commit}",cwd=REF)==PIN
-        assert not text("git","--no-optional-locks","status","--porcelain",cwd=REF)
+    # Even Rust-only training uses the pinned Go checkout's policy fixtures.
+    assert text("git","rev-parse","HEAD",cwd=REF)==PIN
+    assert text("git","rev-parse","v6.2.23^{commit}",cwd=REF)==PIN
+    assert not text("git","--no-optional-locks","status","--porcelain",cwd=REF)
     loader=dest/"load"
     subprocess.run(["go","build","-o",loader,ROOT/"scripts/load/main.go"],check=True)
     binaries={kind:dest/("nuts-"+kind) for kind in args.binaries}
