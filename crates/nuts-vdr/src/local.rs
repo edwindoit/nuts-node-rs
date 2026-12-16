@@ -2,8 +2,10 @@ use crate::{DID_CONTEXT, JWS_CONTEXT, RELATIONS, Resolution, Vdr, add_key, verif
 use nuts_core::{Error, Result, field, now, values};
 use nuts_crypto::{Algorithm, KeyStore};
 use nuts_storage::Tx;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -217,7 +219,9 @@ impl Vdr {
         current.active()?;
         let mut services = values(&current.doc["service"]).to_vec();
         if let Some(id) = old {
-            let fragment = id.rsplit_once('#').map_or(id, |(_, v)| v);
+            // The tag matches a URI's fragment, never its path. A bare
+            // string that happens to equal a fragment must not delete it.
+            let fragment = id.split_once('#').map_or("", |(_, v)| v);
             services.retain(|v| {
                 v["id"]
                     .as_str()
@@ -294,6 +298,46 @@ impl Version {
         Ok(())
     }
 }
+/// NewIDForService hashes the tag's encoding/json map representation.
+/// Values pass through interface{} and therefore through binary64. Go
+/// uses decimal form for [1e-6, 1e21) and keeps the sign of negative zero.
+struct ServiceJson;
+
+impl serde_json::ser::Formatter for ServiceJson {
+    fn write_u64<W: Write + ?Sized>(&mut self, w: &mut W, value: u64) -> io::Result<()> {
+        self.write_f64(w, value as f64)
+    }
+    fn write_i64<W: Write + ?Sized>(&mut self, w: &mut W, value: i64) -> io::Result<()> {
+        self.write_f64(w, value as f64)
+    }
+    fn write_f64<W: Write + ?Sized>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
+        if value == 0.0 && value.is_sign_negative() {
+            return w.write_all(b"-0");
+        }
+        w.write_all(ryu_js::Buffer::new().format_finite(value).as_bytes())
+    }
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        w: &mut W,
+        text: &str,
+    ) -> io::Result<()> {
+        let mut start = 0;
+        for (i, ch) in text.char_indices() {
+            let escape = match ch {
+                '&' => b"\\u0026",
+                '<' => b"\\u003c",
+                '>' => b"\\u003e",
+                '\u{2028}' => b"\\u2028",
+                '\u{2029}' => b"\\u2029",
+                _ => continue,
+            };
+            w.write_all(&text.as_bytes()[start..i])?;
+            w.write_all(escape)?;
+            start = i + ch.len_utf8();
+        }
+        w.write_all(&text.as_bytes()[start..])
+    }
+}
 fn service(did: &str, request: &Value) -> Result<Value> {
     let kind = field(request, "type")?;
     let endpoint = &request["serviceEndpoint"];
@@ -302,13 +346,13 @@ fn service(did: &str, request: &Value) -> Result<Value> {
     }
     let mut result = json!({"id":"","type":kind,"serviceEndpoint":endpoint});
     result.sort_all_objects();
-    // Go encoding/json uses HTML escaping and sorted map keys.
-    let bytes = serde_json::to_string(&result)?
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+    let mut bytes = Vec::new();
+    result.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut bytes,
+        ServiceJson,
+    ))?;
+    // Return and store the same numeric values that went into the digest.
+    let mut result: Value = serde_json::from_slice(&bytes)?;
     let fragment = bs58::encode(Sha256::digest(bytes)).into_string();
     result["id"] = format!("{did}#{fragment}").into();
     Ok(result)

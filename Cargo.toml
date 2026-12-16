@@ -40,7 +40,7 @@ rustix = { version = "1.1", features = ["process", "time"] }
 ipnet = "2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "stream"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 serde_yaml_ng = "0.10"
 sha2 = { version = "0.10", features = ["oid"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres", "any"] }
@@ -88,6 +88,7 @@ nuts-discovery = { path = "crates/nuts-discovery" }
 nuts-auth = { path = "crates/nuts-auth" }
 flate2 = "1"
 regex = "1"
+ryu-js = "0.2.2"
 unicode-normalization = "0.1.26"
 json-ld = { version = "0.21.4", features = ["serde"] }
 ssi-rdf = "0.1.1"

@@ -35,6 +35,36 @@ def subject_contract(node):
     assert node.internal(path+"/service?type=example") is None
     return did,node.resolve(did)["document"]
 
+def service_ids(go, rust):
+    path = BASE + "/subject/clinic/service"
+    for node in (go, rust):
+        node.create("clinic")
+    # NewIDForService marshals a map of interface{} values. Check negative
+    # zero, decimal cutovers, rounding and escaped strings against the tag.
+    endpoints = [
+        {"n": 0}, {"n": -0.0}, {"n": 1.0}, {"n": 1.25e-6},
+        {"n": 1e-7}, {"n": 1e-6}, {"n": 1e18}, {"n": 1e20}, {"n": 1e21},
+        {"n": 9007199254740993}, {"n": -12500000000000000000},
+        {"z": "\n\u2028\u2029<>'&♥", "nested": {"β": True, "α": None}},
+        ["https://example.net", "https://b.test"],
+        {"numbers": [5e-324, 1.7976931348623157e308, 0.8455124082255701]},
+    ]
+    for endpoint in endpoints:
+        services = []
+        for node in (go, rust):
+            body = {"type":"probe", "serviceEndpoint":endpoint}
+            entry = node.internal(path, "POST", body)[0]
+            services.append((entry["id"].split("#")[-1], entry["serviceEndpoint"]))
+        assert services[0] == services[1], (endpoint, services)
+    for node in (go, rust):
+        entry = node.internal(path, "POST", SERVICE)[0]
+        fragment = entry["id"].split("#")[-1]
+        node.internal(path+"/"+fragment,"DELETE",status=204)
+        assert node.internal(path+"?type=example") == [entry]
+        node.internal(path+"/%23"+fragment,"DELETE",status=204)
+        assert node.internal(path+"?type=example") is None
+    print("PASS  14 pinned numeric, nested and escaped service IDs and URI fragment matching")
+
 def main():
     go,rust=Node("go"),Node("rust")
     with tls_nodes(go,rust),go.run(),rust.run():
@@ -55,6 +85,7 @@ def main():
             node.internal(BASE+"/did/"+did,status=409)
             node.public("/iam/"+did.rsplit(":",1)[1]+"/did.json",status=404)
         print("PASS  Go <-> Rust did:web over HTTPS, did:jwk, did:key and vdr/v2 lifecycle")
+        service_ids(go, rust)
     node=Node("rust")
     with TemporaryDirectory() as workdir:
         with node.run("--crypto.storage=sql",workdir=workdir):
