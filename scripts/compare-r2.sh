@@ -28,6 +28,15 @@ snapshot() {
     git archive "$2" | tar -xf - -C "$work/$1"
 }
 
+source_digest() {
+    PYTHONPATH=scripts python3 -c 'from benchmark import source_digest; print(source_digest())'
+}
+
+check_source() {
+    [[ $1 == "$(source_digest)" ]] ||
+        { echo "Build inputs changed. Repeat the paths stage before final." >&2; exit 1; }
+}
+
 build_comparison() {
     scripts/oracle.sh
     snapshot r1 v6.2.23-r1
@@ -57,7 +66,10 @@ build_comparison() {
     scripts/bench-go.sh | tee "$out/go.txt"
 }
 
-path_comparison() {
+path_comparison() (
+    inputs=$(source_digest)
+    # Keep the first allocator winner fixed while measuring the code changes.
+    export NUTS_ALLOCATOR=mimalloc
     snapshot ld a81a08dedcd2
     snapshot shared 9ebc585be3a5
     for variant in ld shared; do
@@ -65,19 +77,35 @@ path_comparison() {
     done
     NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/grouped" scripts/build-turbo.sh
     NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/simd" scripts/build-turbo.sh
+    check_source "$inputs"
     python3 scripts/benchmark.py --no-go --out "$out/paths.json" \
-        --rust "base=$bin/$base" --rust "ld=$bin/ld" --rust "shared=$bin/shared" \
+        --rust "base=$bin/mimalloc" --rust "ld=$bin/ld" --rust "shared=$bin/shared" \
         --rust "grouped=$bin/grouped" --rust "simd=$bin/simd"
+)
+
+allocator_comparison() {
+    inputs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha256"])' "$out/paths.json")
+    check_source "$inputs"
+    # Normalization reuse changes allocation pressure. Check the choice again.
+    NUTS_ALLOCATOR=system NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/late-native" scripts/build-turbo.sh
+    NUTS_ALLOCATOR=jemalloc NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/late-jemalloc" scripts/build-turbo.sh
+    cp "$bin/simd" "$bin/late-mimalloc"
+    check_source "$inputs"
+    python3 scripts/benchmark.py --no-go --out "$out/allocators.json" \
+        --rust "native=$bin/late-native" --rust "mimalloc=$bin/late-mimalloc" --rust "jemalloc=$bin/late-jemalloc"
 }
 
 final_comparison() {
+    inputs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha256"])' "$out/paths.json")
+    check_source "$inputs"
     export NUTS_SIMD_JSON=1
     scripts/build-pgo.sh
+    check_source "$inputs"
     turbo="$CARGO_TARGET_DIR/turbo/bin/nuts-node"
     profile=$(cat "$CARGO_TARGET_DIR/turbo/profile-path")
     NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh bench
     python3 scripts/bench_report.py --save-criterion "$out/criterion-r2.json" --simd
-    python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/simd" --rust "pgo=$turbo"
+    python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/late-$base" --rust "pgo=$turbo"
     python3 scripts/benchmark.py --out "$out/http.json" --rust "r1=$bin/r1" --rust "r2=$turbo"
     python3 scripts/bench_report.py --results "$out" --allocator "$base"
 }
@@ -85,7 +113,8 @@ final_comparison() {
 case ${1:-all} in
     build) build_comparison ;;
     paths) path_comparison ;;
+    allocators) allocator_comparison ;;
     final) final_comparison ;;
-    all) build_comparison; path_comparison; final_comparison ;;
-    *) echo "Usage: $0 [all|build|paths|final]" >&2; exit 2 ;;
+    all) build_comparison; path_comparison; allocator_comparison; final_comparison ;;
+    *) echo "Usage: $0 [all|build|paths|allocators|final]" >&2; exit 2 ;;
 esac

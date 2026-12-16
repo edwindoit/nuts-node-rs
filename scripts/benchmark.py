@@ -36,6 +36,16 @@ def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f,"sha256").hexdigest()
 
+def source_digest():
+    """Identify the exact build inputs, including local edits and embedded fixtures."""
+    paths=subprocess.check_output(["git","ls-files","-z","--cached","--others","--exclude-standard",
+                                   "--","Cargo.toml","Cargo.lock",".cargo","crates"],cwd=ROOT)
+    result=hashlib.sha256()
+    for path in sorted(set(paths.split(b"\0"))-{b""}):
+        result.update(path+b"\0")
+        result.update(bytes.fromhex(digest(ROOT/os.fsdecode(path))))
+    return result.hexdigest()
+
 def workloads(node):
     node.create("as")
     _,did=organization(node,"app")
@@ -97,6 +107,7 @@ def run(args,dest):
         shutil.copy2(src,binaries[kind])
     result={
         "spec":"v6.2.23","go_commit":PIN,"rust_commit":text("git","rev-parse","HEAD"),
+        "source_sha256":source_digest(),
         "go_version":text("go","version"),"rust_version":text("rustc","-V"),
         "platform":platform.system()+" "+(platform.mac_ver()[0] or platform.release())+" "+platform.machine(),
         "logical_cpu":os.cpu_count(),
@@ -108,6 +119,13 @@ def run(args,dest):
     if platform.system()=="Darwin":
         result["cpu"]=text("sysctl","-n","machdep.cpu.brand_string")
         result["memory_bytes"]=int(text("sysctl","-n","hw.memsize"))
+    elif platform.system()=="Linux":
+        cpuinfo=Path("/proc/cpuinfo").read_text()
+        model=re.search(r"^(?:model name|Hardware)\s*:\s*(.+)$",cpuinfo,re.M)
+        result["cpu"]=model.group(1).strip() if model else platform.machine()
+        result["memory_bytes"]=os.sysconf("SC_PHYS_PAGES")*os.sysconf("SC_PAGE_SIZE")
+    else:
+        raise RuntimeError("benchmark measurements require macOS or Linux")
     @contextmanager
     def start(kind):
         node=Node("go" if kind=="go" else "rust")

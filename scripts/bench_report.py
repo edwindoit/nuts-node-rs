@@ -78,7 +78,7 @@ def collect(folder, allocator):
             ["git", "rev-parse", "v6.2.23-r1^{commit}"], cwd=ROOT, text=True
         ).strip(),
         "allocator": allocator,
-        "ablation": {name: read(folder/f"{name}.json") for name in ("build", "paths", "pgo")},
+        "ablation": {name: read(folder/f"{name}.json") for name in ("build", "paths", "allocators", "pgo")},
         "go_benchmarks": go_benchmarks(folder/"go.txt"),
         "criterion_ns": {key: read(folder/f"criterion-{key}.json") for key in ("r1", "r2")},
     }
@@ -102,13 +102,17 @@ def validate(data):
     check_run(http, SERVERS)
     check_run(ab["build"], ["r1", "fat", *ALLOCATORS])
     check_run(ab["paths"], ["base", "ld", "shared", "grouped", "simd"])
+    check_run(ab["allocators"], ALLOCATORS)
     check_run(ab["pgo"], ["plain", "pgo"])
     for run in ab.values():
-        for key in ("spec", "go_commit", "rust_version", "go_version", "cpu", "platform", "logical_cpu"):
+        for key in ("spec", "go_commit", "rust_version", "go_version", "cpu", "platform", "logical_cpu", "memory_bytes"):
             assert run[key] == http[key], key
+    for key in ("paths", "allocators", "pgo"):
+        assert ab[key]["source_sha256"] == http["source_sha256"]
     assert ab["build"]["sha256"]["r1"] == http["sha256"]["r1"]
-    assert ab["build"]["sha256"][data["allocator"]] == ab["paths"]["sha256"]["base"]
-    assert ab["paths"]["sha256"]["simd"] == ab["pgo"]["sha256"]["plain"]
+    assert ab["build"]["sha256"]["mimalloc"] == ab["paths"]["sha256"]["base"]
+    assert ab["paths"]["sha256"]["simd"] == ab["allocators"]["sha256"]["mimalloc"]
+    assert ab["allocators"]["sha256"][data["allocator"]] == ab["pgo"]["sha256"]["plain"]
     assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
     for release in ("r1", "r2"):
         for case in CASES:
@@ -134,12 +138,14 @@ def ablations(data):
     for label, run, before, after in [
         ("Fat LTO profile", "build", "r1", "fat"),
         ("Native CPU", "build", "fat", "native"),
-        ("mimalloc", "build", "native", "mimalloc"),
-        ("jemalloc", "build", "native", "jemalloc"),
+        ("mimalloc before code changes", "build", "native", "mimalloc"),
+        ("jemalloc before code changes", "build", "native", "jemalloc"),
         ("JSON-LD digest reuse", "paths", "base", "ld"),
         ("Shared router state", "paths", "ld", "shared"),
         ("SQLite group commit", "paths", "shared", "grouped"),
         ("SIMD encoding", "paths", "grouped", "simd"),
+        ("mimalloc after code changes", "allocators", "native", "mimalloc"),
+        ("jemalloc after code changes", "allocators", "native", "jemalloc"),
         ("PGO", "pgo", "plain", "pgo"),
     ]:
         ratios = [metric(ab[run], after, op)/metric(ab[run], before, op) for op in OPERATIONS]
@@ -156,7 +162,6 @@ def report(data):
     validate(data)
     run = data["http"]
     ct = data["criterion_ns"]
-    alloc = data["ablation"]["build"]
     winner = ALLOCATORS[data["allocator"]]
     total = requests(run)
     slow = sum(s["over_1s"] for trials in run["runs"].values() for t in trials for s in t.values())
@@ -189,14 +194,16 @@ def report(data):
         "Each row compares two builds in the same run. Positive values mean more requests per second. The last column gives the geometric mean of the six ratios with equal weight. Small differences can be noise.", ""]
     out += table(["Change", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Mean"], ablations(data))
     out += [
-        "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes then accumulate on the selected allocator. PGO compares the final code with and without profile feedback.",
+        "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes accumulate on mimalloc. A second allocator run checks whether the choice still holds after digest reuse. PGO compares the final code with and without profile feedback.",
         "", "### Allocators", "",
         f"Turbo uses **{winner}**. Each request cell gives requests per second and p99 in microseconds. The two memory columns use MiB.", ""]
     rows = []
-    for k, title in ALLOCATORS.items():
-        ready, loaded = memory(alloc, k)
-        pairs = [f"{metric(alloc,k,op):,.0f} / {metric(alloc,k,op,'p99_us'):,.0f}" for op in OPERATIONS]
-        rows.append([title, *pairs, f"{ready:.1f}", f"{loaded:.1f}"])
+    for stage, label in (("build", "Before"), ("allocators", "After")):
+        alloc = data["ablation"][stage]
+        for k, title in ALLOCATORS.items():
+            ready, loaded = memory(alloc, k)
+            pairs = [f"{metric(alloc,k,op):,.0f} / {metric(alloc,k,op,'p99_us'):,.0f}" for op in OPERATIONS]
+            rows.append([f"{label} · {title}", *pairs, f"{ready:.1f}", f"{loaded:.1f}"])
     out += table(["Allocator", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Ready", "Loaded"], rows)
     out += ["### Encoder on real protocol values", "",
             "Criterion measures both encoders on the same decoded objects in the R2 executable. Each pair must produce identical bytes. Times are in nanoseconds.", ""]
