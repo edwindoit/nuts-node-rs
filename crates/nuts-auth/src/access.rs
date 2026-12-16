@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use nuts_core::{Error, Result, digest, field, now, random_token};
+use nuts_core::{Error, Result, field, now, random_token, sha256};
 use nuts_crypto::{Dpop, ProofTarget, strict_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -117,7 +117,7 @@ impl Auth {
             return Err(Error::internal());
         }
         self.0.issued.insert(
-            digest(token),
+            sha256(token),
             Arc::new(Token {
                 expires,
                 standard: ordinary.into(),
@@ -126,7 +126,10 @@ impl Auth {
         );
         Ok(response)
     }
-    pub(super) async fn lookup(&self, token: &str, extended: bool) -> Result<Bytes> {
+    /// RFC 7662 response for a protected internal caller. Cache hits hash the
+    /// token into a fixed-size stack key and return a shared immutable body.
+    /// Extended results contain the original signed presentations.
+    pub async fn introspect(&self, token: &str, extended: bool) -> Result<Bytes> {
         let inactive = Bytes::from_static(br#"{"active":false}"#);
         if token.len() != 43
             || !token
@@ -135,7 +138,7 @@ impl Auth {
         {
             return Ok(inactive);
         }
-        let hash = digest(token);
+        let hash = sha256(token);
         let record = if let Some(t) = self.0.issued.get(&hash) {
             t
         } else {
@@ -205,7 +208,7 @@ async fn answer(a: Auth, headers: HeaderMap, body: Bytes, extended: bool) -> Res
     if tokens.next().is_some() {
         return Err(Error::invalid("duplicate token"));
     }
-    let bytes = a.lookup(&input, extended).await?;
+    let bytes = a.introspect(&input, extended).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/json"),

@@ -57,7 +57,7 @@ class Node:
         self.identity = self.pub
         self.ca = None
     @contextmanager
-    def run(self, *extra, prepare=None, workdir=None, issuer_driver=False, environment=None):
+    def run(self, *extra, prepare=None, workdir=None, issuer_driver=False, environment=None, discard_log=False):
         with tempfile.TemporaryDirectory(prefix=f"nuts-{self.kind}-") as tmp:
             directory = Path(workdir or tmp)
             if prepare:
@@ -79,7 +79,8 @@ class Node:
                 env["NUTS_INTEROP_CA"]=str(self.ca)
             with (directory/"process.log").open("wb") as log:
                 self.started = time.perf_counter_ns()
-                self.process = subprocess.Popen(args, cwd=directory, env=env, stdout=log, stderr=log,
+                sink = subprocess.DEVNULL if discard_log else log
+                self.process = subprocess.Popen(args, cwd=directory, env=env, stdout=sink, stderr=sink,
                                                 stdin=subprocess.PIPE if issuer_driver else subprocess.DEVNULL)
                 try:
                     deadline = time.monotonic()+15

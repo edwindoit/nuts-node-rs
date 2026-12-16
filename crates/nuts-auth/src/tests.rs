@@ -51,19 +51,19 @@ async fn token_projection_and_cache_miss() -> Result<()> {
         )
         .await?;
     let raw = field(&token, "access_token")?;
-    let live = a.lookup(raw, false).await?;
+    let live = a.introspect(raw, false).await?;
     let usual: Value = serde_json::from_slice(&live)?;
     assert_eq!(usual["active"], true);
     assert_eq!(usual["city"], "Delft");
     assert_eq!(usual["cnf"]["jkt"], "thumbprint");
     assert!(usual.get("vps").is_none());
     a.0.issued.invalidate_all();
-    let cold = a.lookup(raw, false).await?;
+    let cold = a.introspect(raw, false).await?;
     assert_eq!(cold, live);
-    let extended: Value = serde_json::from_slice(&a.lookup(raw, true).await?)?;
+    let extended: Value = serde_json::from_slice(&a.introspect(raw, true).await?)?;
     assert_eq!(extended["vps"], json!([]));
     assert!(extended.get("city").is_none());
-    assert_eq!(a.lookup("other", false).await?, r#"{"active":false}"#);
+    assert_eq!(a.introspect("other", false).await?, r#"{"active":false}"#);
     for name in [
         "active",
         "client_id",

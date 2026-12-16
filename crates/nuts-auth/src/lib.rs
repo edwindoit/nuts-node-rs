@@ -48,7 +48,7 @@ struct Inner {
     vcr: Vcr,
     http: Outbound,
     policies: policy::Policies,
-    issued: Cache<String, Arc<access::Token>>,
+    issued: Cache<[u8; 32], Arc<access::Token>>,
     received: Cache<String, Arc<access::Received>>,
 }
 impl Auth {
@@ -63,7 +63,7 @@ impl Auth {
         let issued = Cache::builder()
             .time_to_live(Duration::from_secs(TOKEN_TTL as u64))
             .max_capacity(32 * 1024 * 1024)
-            .weigher(|_: &String, t: &Arc<access::Token>| t.weight())
+            .weigher(|_: &[u8; 32], t: &Arc<access::Token>| t.weight())
             .build();
         let received = Cache::builder()
             .time_to_live(Duration::from_secs(TOKEN_TTL as u64))

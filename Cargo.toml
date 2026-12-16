@@ -90,3 +90,4 @@ ssi-rdf = "0.1.1"
 rdf-types = "0.22"
 futures = "0.3"
 serde_urlencoded = "0.7"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }

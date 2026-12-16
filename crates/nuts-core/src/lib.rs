@@ -38,8 +38,11 @@ pub fn unb64(v: &str) -> Result<Vec<u8>> {
         .decode(v)
         .map_err(|_| Error::invalid("invalid base64url"))
 }
+pub fn sha256(v: impl AsRef<[u8]>) -> [u8; 32] {
+    Sha256::digest(v).into()
+}
 pub fn digest(v: impl AsRef<[u8]>) -> String {
-    b64(Sha256::digest(v))
+    b64(sha256(v))
 }
 pub fn random_token() -> String {
     let mut bytes = [0; 32];
