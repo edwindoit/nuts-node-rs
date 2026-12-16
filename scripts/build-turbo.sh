@@ -5,12 +5,13 @@ cd "$(dirname "$0")/.."
 host=$(rustc -vV | sed -n 's/^host: //p')
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 out="$target/turbo/bin"
-case ${NUTS_ALLOCATOR:-system} in
+allocator=${NUTS_ALLOCATOR:-mimalloc}
+case "$allocator" in
     system) features="" ;;
-    mimalloc|jemalloc) features="alloc-$NUTS_ALLOCATOR" ;;
+    mimalloc|jemalloc) features="alloc-$allocator" ;;
     *) echo "NUTS_ALLOCATOR must be system, mimalloc or jemalloc" >&2; exit 2 ;;
 esac
-case ${NUTS_SIMD_JSON:-0} in
+case ${NUTS_SIMD_JSON:-1} in
     0) ;;
     1) features="$features simd-json" ;;
     *) echo "NUTS_SIMD_JSON must be 0 or 1" >&2; exit 2 ;;

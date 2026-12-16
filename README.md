@@ -16,6 +16,32 @@ cargo build --locked --release -p nuts-node
 "${CARGO_TARGET_DIR:-target}/release/nuts-node" version
 ```
 
+## Turbo performance
+
+Use the portable release command above for CI and distribution. The optional `turbo` profile uses optimization level 3, fat LTO, one code generation unit, stripped symbols and abort on panic. The scripts add `-C target-cpu=native` only for the host target. A native executable can require CPU instructions unavailable on another machine. A panic terminates the process. SIGINT and SIGTERM still use graceful shutdown.
+
+```sh
+# Local build without profile feedback
+scripts/build-turbo.sh
+
+# Local build with profile feedback, using the test prerequisites below
+rustup component add llvm-tools-preview
+scripts/oracle.sh
+scripts/build-pgo.sh
+"${CARGO_TARGET_DIR:-target}/turbo/bin/nuts-node" version
+NUTS_TEST_PROFILE=release NUTS_TEST_TURBO=1 scripts/integration.sh
+```
+
+The PGO script builds an instrumented server and runs all six HTTP workloads with the pinned Go fixtures. It also runs Criterion on the host. It merges the fresh profiles with the Rust toolchain’s `llvm-profdata`, weighting HTTP counters eight times as heavily as Criterion counters to limit the influence of tight loops. The profile filename includes its SHA-256 digest so Cargo rebuilds when training changes. The test command runs the selected executable in the process checks. Rust’s unit test harness uses the release profile with unwinding and the same Cargo features.
+
+| Build variable | Default | Other settings |
+|---|---|---|
+| `NUTS_CPU` | `native` | A CPU from `rustc --print target-cpus` |
+| `NUTS_ALLOCATOR` | `mimalloc` | `system` or `jemalloc`. The Cargo features `alloc-mimalloc` and `alloc-jemalloc` are mutually exclusive |
+| `NUTS_SIMD_JSON` | `1` | `0` disables the `simd-json` feature. Only serialization of selected decoded values uses sonic-rs. Input validation always uses serde_json |
+
+To reproduce the [benchmark report](BENCHMARKS.md), use a full checkout with the `v6.2.23-r1` tag and run `scripts/compare-r2.sh` on an otherwise idle host. The `build` stage compares the baseline, CPU and allocators. The `paths` stage measures individual code changes. The `allocators` stage repeats the allocator comparison with those changes. The `final` stage runs PGO, Criterion and the three-way HTTP comparison. Each stage reads its predecessors’ results in `${CARGO_TARGET_DIR:-target}/release-bench` or `NUTS_BENCH_DIR`. The final stage writes the report and raw data. Run `python3 scripts/bench_report.py --replay` to regenerate the report without running benchmarks.
+
 ## Local check
 
 Run the following commands from the repository root in a clean shell. Use free ports on the loopback interface. This example starts a development node without internal authentication, remote denylist downloads or external credentials. Use only disposable test data.
