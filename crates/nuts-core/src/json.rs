@@ -114,6 +114,19 @@ pub fn strict_json(bytes: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }
 
+/// Encode an already decoded value. Keep the interface narrow: raw JSON,
+/// protocol input, duplicate checks and float parsing stay with serde_json.
+pub fn wire_json(value: &Value) -> Result<String> {
+    #[cfg(feature = "simd-json")]
+    {
+        sonic_rs::to_string(value).map_err(|_| Error::internal())
+    }
+    #[cfg(not(feature = "simd-json"))]
+    {
+        Ok(serde_json::to_string(value)?)
+    }
+}
+
 /// Apply Axum's media type and body limits, then reject duplicate properties
 /// at any level. Never include a field value in a parsing error.
 pub struct JsonBody(pub Value);
@@ -134,6 +147,32 @@ impl<S: Send + Sync> FromRequest<S> for JsonBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wire_encoding_matches_serde_for_protocol_values() {
+        let controls = (0..=127).map(char::from).collect::<String>();
+        let value = serde_json::json!({
+            "string": [controls, "𐀀☃東京", "x".repeat(8192)],
+            "number": [i64::MIN, u64::MAX, -0.0, f64::MIN_POSITIVE, f64::MAX],
+            "nested": [true, false, null, {"$serde_json::private::RawValue":"[]" }],
+        });
+        assert_eq!(wire_json(&value).unwrap(), value.to_string());
+        let negative_zero = strict_json(b"-0").unwrap();
+        assert!(negative_zero.as_f64().unwrap().is_sign_negative());
+        assert_eq!(wire_json(&negative_zero).unwrap(), "-0.0");
+        // Sweep exponents and mantissas without random test inputs.
+        let mut bits = 1u64;
+        for _ in 0..8192 {
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n = f64::from_bits(bits);
+            if n.is_finite() {
+                let value = Value::from(n);
+                let encoded = wire_json(&value).unwrap();
+                assert_eq!(encoded, value.to_string());
+                assert_eq!(strict_json(encoded.as_bytes()).unwrap(), value);
+            }
+        }
+    }
+
     #[test]
     fn rejects_duplicates_and_bounds_nested_input() {
         let nested = |n| format!("{}0{}", "[".repeat(n), "]".repeat(n));

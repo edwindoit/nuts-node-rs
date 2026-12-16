@@ -1,6 +1,8 @@
 """Exercise listener separation, config layering and OTLP export."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import signal
 import subprocess
+import tempfile
 import threading
 from harness import Node, RUST, call
 
@@ -47,7 +49,17 @@ def main():
         thread.join()
     assert any(p=="/v1/traces" and b"http.request" in data for p,data in Collector.messages)
     assert all(b"hidden" not in data for _,data in Collector.messages)
-    print("PASS  operations, listener isolation, YAML/CLI and OTLP redaction")
+    assert rust.process.returncode==0
+    with tempfile.TemporaryDirectory() as work:
+        node=Node("rust")
+        with node.run(workdir=work):
+            _,doc=node.create("shutdown")
+            node.process.send_signal(signal.SIGTERM)
+            assert node.process.wait(timeout=8)==0
+        with node.run(workdir=work):
+            assert node.resolve(doc["id"])["document"]==doc
+        assert node.process.returncode==0
+    print("PASS  operations, listener isolation, YAML/CLI, OTLP redaction and SIGTERM/SIGINT restart")
 
 if __name__=="__main__":
     main()

@@ -9,7 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+simd-json = ["dep:sonic-rs"]
+
 [dependencies]
+sonic-rs = { version = "0.5.12", optional = true }
 httpdate.workspace = true
 moka.workspace = true
 axum.workspace = true

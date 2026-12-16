@@ -109,7 +109,7 @@ impl Auth {
         }
         let token = field(&response, "access_token")?;
         let ordinary = serde_json::to_string(&standard)?;
-        let full = serde_json::to_string(&extended)?;
+        let full = nuts_core::wire_json(&extended)?;
         if !self
             .save_sealed(ISSUED, token, &(expires, &ordinary, &full), expires)
             .await?

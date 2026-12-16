@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 //! All credentials and access tokens are signed and issued during setup.
 //! Timed loops use the production verification, matching and lookup functions.
+// Use the server's allocator selection in this separate executable.
+#[path = "../src/allocator.rs"]
+mod allocator;
+
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -178,6 +182,28 @@ fn authorization(c: &mut Criterion) {
             .iter(|| async { f.auth.introspect(black_box(&missing), false).await.unwrap() })
     });
     group.finish();
+
+    // Isolate the encoder on the actual signed presentation and its
+    // introspection record. Both measurements use the same release build.
+    #[cfg(feature = "simd-json")]
+    {
+        let body = rt.block_on(f.auth.introspect(&f.token, true)).unwrap();
+        let extended = nuts_core::strict_json(&body).unwrap();
+        let jwt = extended["vps"][0].as_str().unwrap();
+        let payload = nuts_core::unb64(jwt.split('.').nth(1).unwrap()).unwrap();
+        let claims = nuts_core::strict_json(&payload).unwrap();
+        let mut group = c.benchmark_group("JSON");
+        for (case, input) in [("vp", claims), ("extended", extended)] {
+            assert_eq!(nuts_core::wire_json(&input).unwrap(), input.to_string());
+            group.bench_function(format!("serde_{case}"), |b| {
+                b.iter(|| serde_json::to_string(black_box(&input)).unwrap())
+            });
+            group.bench_function(format!("simd_{case}"), |b| {
+                b.iter(|| nuts_core::wire_json(black_box(&input)).unwrap())
+            });
+        }
+        group.finish();
+    }
 }
 criterion_group! {
     name=benches;

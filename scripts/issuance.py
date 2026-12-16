@@ -29,7 +29,7 @@ def provision(n):
     n.public(n.n2n+"/openid4vci/credential","POST",{},status=401)
 
 def rust_offer(mode,node,workdir,cid):
-    cmd=[str(RUST.parent/"examples"/"offer"),mode,cid,"--strictmode=false","--url="+node.identity,
+    cmd=[os.getenv("NUTS_TEST_OFFER",str(RUST.parent/"examples"/"offer")),mode,cid,"--strictmode=false","--url="+node.identity,
          "--tls.truststorefile="+str(node.ca)]
     cmd.extend(getattr(node,"storage_args",[]))
     if getattr(node,"mutual",False):

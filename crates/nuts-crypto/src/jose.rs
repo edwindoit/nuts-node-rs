@@ -189,7 +189,7 @@ impl PrivateKey {
     pub fn jwt(&self, kid: &str, claims: &Value) -> Result<String> {
         self.jws(
             json!({"typ":"JWT","kid":kid}),
-            &serde_json::to_vec(claims)?,
+            nuts_core::wire_json(claims)?.as_bytes(),
             false,
         )
     }

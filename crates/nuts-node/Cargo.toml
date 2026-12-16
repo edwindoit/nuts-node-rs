@@ -12,6 +12,7 @@ workspace = true
 [features]
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator"]
+simd-json = ["nuts-core/simd-json"]
 
 [dependencies]
 mimalloc = { version = "0.1.52", optional = true }
@@ -40,3 +41,12 @@ nuts-vdr.workspace = true
 nuts-vcr.workspace = true
 nuts-discovery.workspace = true
 nuts-auth.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+criterion.workspace = true
+tower.workspace = true
+
+[[bench]]
+name = "hot_paths"
+harness = false
