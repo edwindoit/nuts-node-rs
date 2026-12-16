@@ -13,6 +13,7 @@ OPERATIONS = {
     "introspect":"Active token",
     "jwt_vc":"Verify JWT VC",
     "ldp_vc":"Verify JSON-LD VC",
+    "s2s":"New service token",
 }
 CASES = {
     "JWS/EdDSA":"Ed25519",
@@ -90,8 +91,9 @@ def report(data):
         f"- {http.get('cpu','CPU')}, {http['logical_cpu']} logical CPUs, {http.get('memory_bytes',0)/2**30:.0f} GiB RAM. {http['platform']}.",
         f"- `{http['go_version']}` with the pinned Dockerfile flags and no overlay. `{http['rust_version']}` with the workspace release profile.",
         "- Both servers used the same policy, filesystem keys, SQLite, development mode, two listeners and no internal bearer middleware. HTTP request logging was off. The processes wrote output to the null device. Required application audit events still incurred formatting costs.",
-        f"- {len(trials['go'])} trials per server with alternating server order and rotating workload order. Each workload used {http['connections']} persistent HTTP/1.1 connections on loopback. Each connection had one outstanding request. Warm-up lasted {http['warmup_ms']/1000:g} s. Measurement lasted {http['measure_ms']/1000:g} s plus drain time.",
+        f"- {len(trials['go'])} trials per server with alternating server order and rotating read workload order. Each workload used {http['connections']} persistent HTTP/1.1 connections on loopback. Each connection had one outstanding request. Warm-up lasted {http['warmup_ms']/1000:g} s. Measurement lasted {http['measure_ms']/1000:g} s plus drain time.",
         "- Status and DID reads used the public listener. The internal listener received RFC 7662 introspection of a real DPoP-bound service token and verification of two locally issued organization credentials. Credential checks used the node's own DID and no status list. No external network or TLS cost is included.",
+        "- The final workload in each trial requested a new DPoP-bound token with `Cache-Control: no-cache`. Two local subjects acted as the client and authorization server. The flow includes HTTP metadata and policy lookup subject to caching, wallet selection, a signed JWT presentation, verification, nonce storage and issuance. The client parsed each grant and checked that every access token was distinct, including during warm-up.",
         f"- Time covers writing the request through reading and checking the body. Histograms round up to one microsecond. There were {slow:,} samples at or above the one-second bucket. An out-of-range p99 stops the client.",
         "- This closed-loop load includes client costs. It measures latency under fixed concurrency and can understate queuing delays under sustained overload. These figures cannot predict performance on a remote network, a PostgreSQL deployment or another machine.",
         "", "## Reproduction", "",

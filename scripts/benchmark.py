@@ -40,8 +40,9 @@ def workloads(node):
     verify(node,"vc",vc)
     ld=node.internal(B+"/holder/app/vc")[0]
     verify(node,"vc",ld)
-    result=node.internal(A+"app/request-service-access-token","POST",
-                         {"authorization_server":node.identity+"/oauth2/as","scope":"jwt"})
+    service=A+"app/request-service-access-token"
+    grant={"authorization_server":node.identity+"/oauth2/as","scope":"jwt"}
+    result=node.internal(service,"POST",grant)
     token=result["access_token"]
     active=introspect(node,token)
     assert active["active"] and active["scope"]=="jwt" and "cnf" in active
@@ -55,16 +56,23 @@ def workloads(node):
                       F["Content-Type"],'"active":true'),
         "jwt_vc":(endpoint,"POST",body(vc),"application/json",'"validity":true'),
         "ldp_vc":(endpoint,"POST",body(ld),"application/json",'"validity":true'),
+        "s2s":(node.api+service,"POST",json.dumps(grant,separators=(",",":")),"application/json",'"token_type":"DPoP"'),
     }
 
 def measure(loader,work,args):
     url,method,body,ct,expected=work
-    status,_,data=call(url,method,body or None,{"Content-Type":ct} if ct else {},raw=True)
+    fresh=url.endswith("/request-service-access-token")
+    headers={"Content-Type":ct} if ct else {}
+    if fresh:
+        headers["Cache-Control"]="no-cache"
+    status,_,data=call(url,method,body or None,headers,raw=True)
     assert status==200 and expected.encode() in data
-    cfg={"URL":url,"Method":method,"Body":body,"ContentType":ct,"Expected":expected,
+    cfg={"URL":url,"Method":method,"Body":body,"ContentType":ct,"Expected":expected,"FreshToken":fresh,
          "Connections":args.connections,"WarmupMS":args.warmup_ms,"MeasureMS":args.measure_ms}
-    res=subprocess.run([loader],input=json.dumps(cfg),text=True,check=True,capture_output=True,
+    res=subprocess.run([loader],input=json.dumps(cfg),text=True,capture_output=True,
                        timeout=(args.measure_ms+args.warmup_ms)/1000+15)
+    if res.returncode:
+        raise RuntimeError("load client failed: "+res.stderr[-512:])
     sample=json.loads(res.stdout)
     sample["response_bytes"]=len(data)
     sample["request_body_bytes"]=len(body.encode())
@@ -111,8 +119,10 @@ def run(args,dest):
         for kind in order(i):
             with start(kind) as node:
                 work=workloads(node)
-                sequence=list(work)
-                sequence=sequence[i%len(sequence):]+sequence[:i%len(sequence)]
+                # Run the write-heavy grant scenario last. Its token and
+                # nonce rows must not carry over to the read measurements.
+                sequence=[name for name in work if name!="s2s"]
+                sequence=sequence[i%len(sequence):]+sequence[:i%len(sequence)]+["s2s"]
                 samples={}
                 for name in sequence:
                     test=measure(loader,work[name],args)

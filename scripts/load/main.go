@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 type config struct {
 	URL, Method, Body, ContentType, Expected string
 	Connections, WarmupMS, MeasureMS         int
+	FreshToken                               bool
 }
 type sample struct {
 	elapsed time.Duration
@@ -45,6 +47,10 @@ func main() {
 	req.Header.Set("Accept", "application/json")
 	if cfg.ContentType != "" {
 		req.Header.Set("Content-Type", cfg.ContentType)
+	}
+	var tokens sync.Map
+	if cfg.FreshToken {
+		req.Header.Set("Cache-Control", "no-cache")
 	}
 	var wire bytes.Buffer
 	must(req.Write(&wire))
@@ -80,6 +86,23 @@ func main() {
 				must(res.Body.Close())
 				if res.StatusCode != http.StatusOK || res.Close || body.Len() >= 2<<20 || !bytes.Contains(body.Bytes(), marker) {
 					log.Fatalf("unexpected HTTP response, status %d, size %d, close %t", res.StatusCode, body.Len(), res.Close)
+				}
+				if cfg.FreshToken {
+					// Verify every S2S request went through issuance. Store
+					// only digests for the life of this one client process.
+					var grant struct {
+						AccessToken string `json:"access_token"`
+						Type        string `json:"token_type"`
+						Scope       string `json:"scope"`
+						Kid         string `json:"dpop_kid"`
+					}
+					must(json.Unmarshal(body.Bytes(), &grant))
+					if grant.Type != "DPoP" || grant.Scope != "jwt" || grant.AccessToken == "" || grant.Kid == "" {
+						log.Fatal("invalid grant in the service token workload")
+					}
+					if _, seen := tokens.LoadOrStore(sha256.Sum256([]byte(grant.AccessToken)), struct{}{}); seen {
+						log.Fatal("service token was reused")
+					}
 				}
 			}
 			histogram := make([]uint32, maxUS+1)
