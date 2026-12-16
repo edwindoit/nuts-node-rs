@@ -3,6 +3,12 @@
 Reference: nuts-foundation/nuts-node tag v6.2.23, commit 9c3bc8e0a2ada88973399f3066d63590df229c6e.
 The build host has no Docker client or daemon. The reference for live checks is a local Go build using the Dockerfile toolchain and flags. Container suites are reported separately.
 
+This implementation uses new databases. It consolidates the 11 pinned Goose migrations into a portable baseline, then adds SQL sessions, encrypted keys, indexes and trust records. It does not import an existing Go database. Use separate data directories.
+
+The listener split follows http/engine.go. The public interface includes status and diagnostics. Only internal application routes use the authorized_keys middleware. Both interfaces enforce request size, concurrency and processing time limits. Structured audit events omit query strings and path captures. Authenticated internal bearer tokens remain reusable until expiry. Single-use protocol nonces use an atomic SQL insert.
+
+The node uses stricter DPoP target comparison (scheme and port included), a 60-second proof window plus bounded skew, and denies link-local metadata in every mode. Local development permits HTTP and loopback. Private address ranges require an explicit CIDR grant. HTTP redirects and proxy environment variables are disabled. RSA operations use AWS-LC, TLS uses rustls. The signed denylist is checked after the standard TLS verifier. The legacy gRPC CRL distribution service is excluded.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
@@ -53,10 +59,10 @@ The build host has no Docker client or daemon. The reference for live checks is 
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `POST /internal/crypto/v1/sign_jwt` | signJwt | Pending |
-| `POST /internal/crypto/v1/sign_jws` | signJws | Pending |
-| `POST /internal/crypto/v1/encrypt_jwe` | encryptJwe | Pending |
-| `POST /internal/crypto/v1/decrypt_jwe` | decryptJwe | Pending |
+| `POST /internal/crypto/v1/sign_jwt` | signJwt | Implemented |
+| `POST /internal/crypto/v1/sign_jws` | signJws | Implemented |
+| `POST /internal/crypto/v1/encrypt_jwe` | encryptJwe | Pending VDR key resolution |
+| `POST /internal/crypto/v1/decrypt_jwe` | decryptJwe | Implemented |
 
 ### `didman/v1.yaml`
 
@@ -95,10 +101,10 @@ The build host has no Docker client or daemon. The reference for live checks is 
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /health` | checkHealth | Pending |
-| `GET /status` | getStatus | Pending |
-| `GET /status/diagnostics` | getDiagnostics | Pending |
-| `GET /metrics` | getMetrics | Pending |
+| `GET /health` | checkHealth | Implemented, Rust metrics and live SQL diagnostics |
+| `GET /status` | getStatus | Implemented, Rust metrics and live SQL diagnostics |
+| `GET /status/diagnostics` | getDiagnostics | Implemented, Rust metrics and live SQL diagnostics |
+| `GET /metrics` | getMetrics | Implemented, Rust metrics and live SQL diagnostics |
 
 ### `network/v1.yaml`
 
@@ -185,25 +191,25 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `auth.authorizationendpoint.enabled` | Pending |
 | `auth.clockskew` | Pending |
 | `auth.contractvalidators` | Excluded contracts |
-| `auth.http.timeout` | Pending |
+| `auth.http.timeout` | Omitted legacy option |
 | `auth.irma.autoupdateschemas` | Excluded IRMA |
 | `auth.irma.cors.origin` | Excluded IRMA |
 | `auth.irma.schememanager` | Excluded IRMA |
-| `configfile` | Pending |
-| `cpuprofile` | Pending |
-| `crypto.azurekv.auth.type` | Pending |
-| `crypto.azurekv.hsm` | Pending |
-| `crypto.azurekv.timeout` | Pending |
-| `crypto.azurekv.url` | Pending |
-| `crypto.external.timeout` | Pending |
-| `crypto.external.url` | Pending |
-| `crypto.storage` | Pending |
-| `crypto.vault.address` | Pending |
-| `crypto.vault.pathprefix` | Pending |
-| `crypto.vault.timeout` | Pending |
-| `crypto.vault.token` | Pending |
-| `datadir` | Pending |
-| `didmethods` | Pending |
+| `configfile` | Implemented |
+| `cpuprofile` | Omitted Go profiler |
+| `crypto.azurekv.auth.type` | Omitted external KMS |
+| `crypto.azurekv.hsm` | Omitted external KMS |
+| `crypto.azurekv.timeout` | Omitted external KMS |
+| `crypto.azurekv.url` | Omitted external KMS |
+| `crypto.external.address` | Omitted deprecated backend |
+| `crypto.external.timeout` | Omitted deprecated backend |
+| `crypto.storage` | fs or sql (extension), no external KMS |
+| `crypto.vault.address` | Omitted external KMS |
+| `crypto.vault.pathprefix` | Omitted external KMS |
+| `crypto.vault.timeout` | Omitted external KMS |
+| `crypto.vault.token` | Omitted external KMS |
+| `datadir` | Implemented |
+| `didmethods` | web only, default web |
 | `discovery.client.refresh_interval` | Pending |
 | `discovery.client.refreshinterval` | Pending |
 | `discovery.definitions.directory` | Pending |
@@ -214,22 +220,22 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `events.nats.timeout` | Excluded NATS |
 | `goldenhammer.enabled` | Excluded Golden Hammer |
 | `goldenhammer.interval` | Excluded Golden Hammer |
-| `help` | Pending |
+| `help` | Implemented |
 | `http.cache.maxbytes` | Pending |
-| `http.client.allowedinternalcidrs` | Pending |
-| `http.client.deniedcidrs` | Pending |
-| `http.clientipheader` | Pending |
-| `http.internal.address` | Pending |
-| `http.internal.auth.audience` | Pending |
-| `http.internal.auth.authorizedkeyspath` | Pending |
-| `http.internal.auth.type` | Pending |
-| `http.log` | Pending |
-| `http.public.address` | Pending |
-| `httpclient.timeout` | Pending |
-| `internalratelimiter` | Pending |
+| `http.client.allowedinternalcidrs` | Implemented |
+| `http.client.deniedcidrs` | Implemented |
+| `http.clientipheader` | Implemented |
+| `http.internal.address` | Implemented |
+| `http.internal.auth.audience` | Implemented |
+| `http.internal.auth.authorizedkeyspath` | Implemented |
+| `http.internal.auth.type` | token_v2 or disabled, no legacy token auth |
+| `http.log` | Metadata only, body logging always suppressed |
+| `http.public.address` | Implemented |
+| `httpclient.timeout` | Implemented |
+| `internalratelimiter` | No DAG writes, upstream limiter inactive for web only |
 | `jsonld.contexts.localmapping` | Pending |
 | `jsonld.contexts.remoteallowlist` | Pending |
-| `loggerformat` | Pending |
+| `loggerformat` | Implemented |
 | `network.bootstrapnodes` | Excluded DAG |
 | `network.connectiontimeout` | Excluded DAG |
 | `network.enablediscovery` | Excluded DAG |
@@ -240,49 +246,49 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `network.protocols` | Excluded DAG |
 | `network.v2.diagnosticsinterval` | Excluded DAG |
 | `network.v2.gossipinterval` | Excluded DAG |
-| `pki.denylist.trustedsigner` | Pending |
-| `pki.denylist.url` | Pending |
-| `pki.maxupdatefailhours` | Pending |
-| `pki.softfail` | Pending |
+| `pki.denylist.trustedsigner` | Implemented for signed denylist |
+| `pki.denylist.url` | Implemented for signed denylist |
+| `pki.maxupdatefailhours` | Implemented for signed denylist |
+| `pki.softfail` | Implemented for signed denylist |
 | `policy.directory` | Pending |
 | `storage.bbolt.backup.directory` | Excluded BBolt |
 | `storage.bbolt.backup.interval` | Excluded BBolt |
 | `storage.bbolt.locktimeout` | Excluded BBolt |
-| `storage.redis.address` | Pending |
-| `storage.redis.database` | Pending |
-| `storage.redis.password` | Pending |
-| `storage.redis.sentinel.master` | Pending |
-| `storage.redis.sentinel.nodes` | Pending |
-| `storage.redis.sentinel.password` | Pending |
-| `storage.redis.sentinel.username` | Pending |
-| `storage.redis.tls.truststorefile` | Pending |
-| `storage.redis.username` | Pending |
-| `storage.session.memcached.address` | Pending |
-| `storage.session.redis.address` | Pending |
-| `storage.session.redis.database` | Pending |
-| `storage.session.redis.password` | Pending |
-| `storage.session.redis.sentinel.master` | Pending |
-| `storage.session.redis.sentinel.nodes` | Pending |
-| `storage.session.redis.sentinel.password` | Pending |
-| `storage.session.redis.sentinel.username` | Pending |
-| `storage.session.redis.tls.truststorefile` | Pending |
-| `storage.session.redis.username` | Pending |
-| `storage.sql.connection` | Pending |
-| `storage.sql.rdsiam.dbuser` | Pending |
-| `storage.sql.rdsiam.enabled` | Pending |
-| `storage.sql.rdsiam.region` | Pending |
-| `storage.sql.rdsiam.tokenrefreshinterval` | Pending |
-| `strictmode` | Pending |
-| `tls.certfile` | Pending |
-| `tls.certheader` | Pending |
-| `tls.certkeyfile` | Pending |
-| `tls.offload` | Pending |
-| `tls.truststorefile` | Pending |
-| `tracing.endpoint` | Pending |
-| `tracing.insecure` | Pending |
-| `tracing.servicename` | Pending |
-| `url` | Pending |
+| `storage.redis.address` | SQL only |
+| `storage.redis.database` | SQL only |
+| `storage.redis.password` | SQL only |
+| `storage.redis.sentinel.master` | SQL only |
+| `storage.redis.sentinel.nodes` | SQL only |
+| `storage.redis.sentinel.password` | SQL only |
+| `storage.redis.sentinel.username` | SQL only |
+| `storage.redis.tls.truststorefile` | SQL only |
+| `storage.redis.username` | SQL only |
+| `storage.session.memcached.address` | SQL sessions only |
+| `storage.session.redis.address` | SQL sessions only |
+| `storage.session.redis.database` | SQL sessions only |
+| `storage.session.redis.password` | SQL sessions only |
+| `storage.session.redis.sentinel.master` | SQL sessions only |
+| `storage.session.redis.sentinel.nodes` | SQL sessions only |
+| `storage.session.redis.sentinel.password` | SQL sessions only |
+| `storage.session.redis.sentinel.username` | SQL sessions only |
+| `storage.session.redis.tls.truststorefile` | SQL sessions only |
+| `storage.session.redis.username` | SQL sessions only |
+| `storage.sql.connection` | SQLite and PostgreSQL |
+| `storage.sql.rdsiam.dbuser` | Omitted cloud IAM |
+| `storage.sql.rdsiam.enabled` | Omitted cloud IAM |
+| `storage.sql.rdsiam.region` | Omitted cloud IAM |
+| `storage.sql.rdsiam.tokenrefreshinterval` | Omitted cloud IAM |
+| `strictmode` | Implemented |
+| `tls.certfile` | Outbound rustls |
+| `tls.certheader` | Excluded gRPC |
+| `tls.certkeyfile` | Outbound rustls |
+| `tls.offload` | Excluded gRPC |
+| `tls.truststorefile` | Outbound rustls |
+| `tracing.endpoint` | OTLP HTTP traces |
+| `tracing.insecure` | OTLP HTTP traces |
+| `tracing.servicename` | OTLP HTTP traces |
+| `url` | Implemented |
 | `vcr.openid4vci.definitionsdir` | Pending |
 | `vcr.openid4vci.enabled` | Pending |
 | `vcr.openid4vci.timeout` | Pending |
-| `verbosity` | Pending |
+| `verbosity` | Implemented |

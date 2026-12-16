@@ -24,9 +24,53 @@ nuts-core = { path = "crates/nuts-core" }
 nuts-crypto = { path = "crates/nuts-crypto" }
 nuts-storage = { path = "crates/nuts-storage" }
 nuts-pki = { path = "crates/nuts-pki" }
-nuts-vdr = { path = "crates/nuts-vdr" }
-nuts-vcr = { path = "crates/nuts-vcr" }
-nuts-discovery = { path = "crates/nuts-discovery" }
-nuts-auth = { path = "crates/nuts-auth" }
 nuts-http = { path = "crates/nuts-http" }
-nuts-node = { path = "crates/nuts-node" }
+anyhow = "1"
+thiserror = "2"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["form", "json", "query", "macros"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+humantime = "2"
+ipnet = "2"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres", "any"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "fs", "time", "io-util"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tower = { version = "0.5", features = ["util", "limit"] }
+tower-http = { version = "0.6", features = ["limit", "timeout", "catch-panic", "request-id"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+rand = "0.8"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem", "zeroize"] }
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+aes-gcm = "0.10"
+signature = "2"
+pkcs8 = { version = "0.10", features = ["pem", "std"] }
+ssh-key = { version = "0.6", features = ["std", "ecdsa"] }
+hostname = "0.4"
+tempfile = "3"
+moka = { version = "0.12", features = ["future", "sync"] }
+rustls-webpki = { version = "0.103", features = ["ring", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+arc-swap = "1"
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "trace", "reqwest-client", "reqwest-rustls-webpki-roots"] }
+tracing-opentelemetry = "0.32"
+aws-lc-rs = "1.20"
+aes-kw = { version = "0.2.1", features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+webpki-roots = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

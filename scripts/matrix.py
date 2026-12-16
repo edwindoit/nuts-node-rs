@@ -27,7 +27,7 @@ for file in sorted((ref / "docs/_static").rglob("*.yaml")):
 help_text = subprocess.check_output([oracle, "server", "--help"],text=True)
 flags = set(re.findall(r"^.*?--([a-z][a-z0-9._-]+)\s",help_text,re.M))
 parts.extend(["## Server options", "", "Includes YAML-only engine options. CLI uses dotted names. The environment prefix is `NUTS_` with uppercase keys and underscores for dots.", "", "| Option | Coverage |", "|---|---|"])
-extra = {"auth.http.timeout","pki.denylist.url","pki.denylist.trustedsigner","crypto.external.url","crypto.external.timeout","discovery.client.refresh_interval"}
+extra = {"auth.http.timeout","pki.denylist.url","pki.denylist.trustedsigner","crypto.external.address","crypto.external.timeout","discovery.client.refresh_interval"}
 for key in sorted(flags | extra):
     candidates = [(len(k), v) for k,v in coverage["config"].items() if key == k or key.startswith(k+".")]
     state = max(candidates)[1] if candidates else "Pending"

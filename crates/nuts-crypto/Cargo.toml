@@ -10,3 +10,25 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+moka.workspace = true
+aws-lc-rs.workspace = true
+aes-kw.workspace = true
+sqlx.workspace = true
+nuts-core.workspace = true
+nuts-storage.workspace = true
+async-trait.workspace = true
+rand.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+p384.workspace = true
+pkcs8.workspace = true
+aes-gcm.workspace = true
+signature.workspace = true
+zeroize.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+[dev-dependencies]
+tempfile.workspace = true

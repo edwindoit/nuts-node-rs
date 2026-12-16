@@ -1,1 +1,292 @@
 #![forbid(unsafe_code)]
+//! SQL persistence for a fresh SQLite or PostgreSQL installation.
+//! Both drivers use the same schema and atomic compare-and-set operations.
+use nuts_core::{Config, Error, Result, digest, now};
+use serde::{Serialize, de::DeserializeOwned};
+use sqlx::{
+    Any, AnyPool, ConnectOptions, Executor, Transaction,
+    any::{AnyConnectOptions, AnyPoolOptions},
+};
+use std::time::Duration;
+
+pub type Tx = Transaction<'static, Any>;
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_nuts.sql"),
+    include_str!("../migrations/002_runtime.sql"),
+];
+
+#[derive(Clone)]
+pub struct Store {
+    pool: AnyPool,
+    sqlite: bool,
+}
+
+impl Store {
+    pub async fn open(cfg: &Config) -> Result<Self> {
+        let dsn = cfg.get("storage.sql.connection");
+        let default = format!("sqlite:{}", cfg.datadir().join("sqlite.db").display());
+        if dsn.is_empty() {
+            tokio::fs::create_dir_all(cfg.datadir()).await?
+        }
+        Self::connect(
+            if dsn.is_empty() { &default } else { dsn },
+            cfg.integer("storage.sql.maxconnections") as u32,
+        )
+        .await
+    }
+    pub async fn memory() -> Result<Self> {
+        Self::connect("sqlite::memory:", 1).await
+    }
+    pub async fn connect(dsn: &str, limit: u32) -> Result<Self> {
+        sqlx::any::install_default_drivers();
+        let sqlite = dsn.starts_with("sqlite:");
+        let memory = dsn.contains(":memory:");
+        let normalized = if sqlite && !memory {
+            // Go's SQLite DSNs use sqlite:file: and _pragma query parameters.
+            let file = dsn.strip_prefix("sqlite:").unwrap_or_default();
+            let file = file.strip_prefix("file:").unwrap_or(file);
+            let name = file.split('?').next().unwrap_or_default();
+            if name.is_empty() {
+                return Err(Error::invalid("missing SQLite filename"));
+            }
+            format!("sqlite:{name}?mode=rwc")
+        } else if sqlite || dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+            dsn.to_owned()
+        } else {
+            return Err(Error::invalid("unsupported SQL connection scheme"));
+        };
+        let opts = normalized
+            .parse::<AnyConnectOptions>()
+            .map_err(|_| Error::invalid("invalid SQL configuration"))?
+            .disable_statement_logging();
+        let pool = AnyPoolOptions::new()
+            .max_connections(if memory { 1 } else { limit.clamp(1, 1024) })
+            .min_connections(1)
+            .max_lifetime(None)
+            .idle_timeout(None)
+            .acquire_timeout(Duration::from_secs(8))
+            .after_connect(move |conn, _| {
+                Box::pin(async move {
+                    if sqlite {
+                        conn.execute("PRAGMA busy_timeout=5000").await?;
+                        conn.execute("PRAGMA foreign_keys=ON").await?;
+                        if !memory {
+                            conn.execute("PRAGMA journal_mode=WAL").await?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .connect_with(opts)
+            .await?;
+        let this = Self { pool, sqlite };
+        this.migrate().await?;
+        Ok(this)
+    }
+    pub fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+    pub fn sqlite(&self) -> bool {
+        self.sqlite
+    }
+    pub async fn begin(&self) -> Result<Tx> {
+        // Reserve a write slot before issuing read-modify-write statements.
+        if self.sqlite {
+            Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+        } else {
+            Ok(self.pool.begin().await?)
+        }
+    }
+    async fn migrate(&self) -> Result<()> {
+        let mut tx = self.begin().await?;
+        if !self.sqlite {
+            sqlx::query("SELECT pg_advisory_xact_lock(724855663124677)")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.execute("CREATE TABLE IF NOT EXISTS nuts_schema (version bigint primary key, checksum text not null)").await?;
+        let versions: Vec<(i64, String)> =
+            sqlx::query_as("SELECT version,checksum FROM nuts_schema ORDER BY version")
+                .fetch_all(&mut *tx)
+                .await?;
+        if versions.len() > MIGRATIONS.len() {
+            return Err(Error::invalid("database requires a newer release"));
+        }
+        for (index, sql) in MIGRATIONS.iter().enumerate() {
+            let hash = digest(sql);
+            let version = (index + 1) as i64;
+            if let Some((id, old)) = versions.get(index) {
+                if *id != version || &hash != old {
+                    return Err(Error::invalid("database migration checksum mismatch"));
+                }
+                continue;
+            }
+            tx.execute(*sql).await?;
+            sqlx::query("INSERT INTO nuts_schema(version,checksum) VALUES ($1,$2)")
+                .bind(version)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn healthy(&self) -> bool {
+        sqlx::query("SELECT 1").execute(&self.pool).await.is_ok()
+    }
+    pub async fn get<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
+        let record: Option<String> =
+            sqlx::query_scalar("SELECT payload FROM nuts_kv WHERE namespace=$1 AND name=$2")
+                .bind(space)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        decode(record)
+    }
+    pub async fn put<T: Serialize + ?Sized>(
+        &self,
+        space: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO nuts_kv (namespace,name,payload) VALUES ($1,$2,$3) ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,revision=nuts_kv.revision+1")
+            .bind(space).bind(key).bind(serde_json::to_string(value)?).execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn delete(&self, space: &str, key: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("DELETE FROM nuts_kv WHERE namespace=$1 AND name=$2")
+                .bind(space)
+                .bind(key)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+                > 0,
+        )
+    }
+    /// Insert only when the old record is absent or expired. This is the
+    /// linearization point for nonce, DPoP and JWT replay protection.
+    pub async fn claim<T: Serialize + ?Sized>(
+        &self,
+        space: &str,
+        key: &str,
+        value: &T,
+        expires: i64,
+    ) -> Result<bool> {
+        let current = now();
+        if key.is_empty() || expires <= current {
+            return Err(Error::invalid("invalid session or expiry"));
+        }
+        let result=sqlx::query("INSERT INTO nuts_session(namespace,name,payload,expires_at) VALUES($1,$2,$3,$4)
+              ON CONFLICT(namespace,name) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at
+              WHERE nuts_session.expires_at<=$5")
+              .bind(space).bind(digest(key)).bind(serde_json::to_string(value)?).bind(expires).bind(current)
+              .execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+    pub async fn once(&self, space: &str, key: &str, expires: i64) -> Result<()> {
+        if !self.claim(space, key, &(), expires).await? {
+            return Err(Error::invalid("jti already used"));
+        }
+        Ok(())
+    }
+    pub async fn session<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT payload FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3",
+        )
+        .bind(space)
+        .bind(digest(key))
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        decode(row)
+    }
+    /// Only one consumer can receive an unexpired authorization code.
+    pub async fn take<T: DeserializeOwned>(&self, space: &str, key: &str) -> Result<Option<T>> {
+        let row:Option<String>=sqlx::query_scalar("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3 RETURNING payload")
+            .bind(space).bind(digest(key)).bind(now()).fetch_optional(&self.pool).await?;
+        decode(row)
+    }
+    pub async fn prune(&self) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM nuts_session WHERE expires_at<=$1")
+            .bind(now())
+            .execute(&self.pool)
+            .await?
+            .rows_affected())
+    }
+}
+fn decode<T: DeserializeOwned>(row: Option<String>) -> Result<Option<T>> {
+    row.map(|s| serde_json::from_str(&s).map_err(|_| Error::internal()))
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nuts_core::random_token;
+    async fn contract(db: Store) {
+        let key = random_token();
+        assert!(db.healthy().await);
+        db.put("config", &key, &1).await.unwrap();
+        db.put("config", &key, &2).await.unwrap();
+        assert_eq!(db.get::<i32>("config", &key).await.unwrap(), Some(2));
+        assert!(db.delete("config", &key).await.unwrap());
+        let mut contenders = tokio::task::JoinSet::new();
+        for _ in 0..24 {
+            let store = db.clone();
+            let name = key.clone();
+            contenders.spawn(async move {
+                store
+                    .claim("code", &name, "secret", now() + 60)
+                    .await
+                    .unwrap()
+            });
+        }
+        let mut wins = 0;
+        while let Some(result) = contenders.join_next().await {
+            if result.unwrap() {
+                wins += 1
+            }
+        }
+        assert_eq!(wins, 1);
+        assert_eq!(
+            db.session::<String>("code", &key).await.unwrap().as_deref(),
+            Some("secret")
+        );
+        assert!(db.take::<String>("code", &key).await.unwrap().is_some());
+        assert!(db.take::<String>("code", &key).await.unwrap().is_none());
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("INSERT INTO nuts_kv(namespace,name,payload) VALUES('rollback',$1,'1')")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(db.get::<i64>("rollback", &key).await.unwrap(), None);
+        db.migrate().await.unwrap();
+    }
+    #[tokio::test]
+    async fn sqlite() {
+        contract(Store::memory().await.unwrap()).await;
+        let temp = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "sqlite:file:{}/node?_pragma=foreign_keys(1)&journal_mode(WAL)",
+            temp.path().display()
+        );
+        let db = Store::connect(&dsn, 4).await.unwrap();
+        contract(db.clone()).await;
+        db.pool.close().await;
+        let db = Store::connect(&dsn, 4).await.unwrap();
+        assert!(db.healthy().await);
+    }
+    #[tokio::test]
+    #[ignore = "requires an empty, disposable NUTS_TEST_DATABASE PostgreSQL database"]
+    async fn postgres() {
+        contract(
+            Store::connect(&std::env::var("NUTS_TEST_DATABASE").unwrap(), 4)
+                .await
+                .unwrap(),
+        )
+        .await
+    }
+}

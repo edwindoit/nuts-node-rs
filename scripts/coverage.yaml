@@ -3,7 +3,39 @@ api:
   didman/v1.yaml: Excluded didman
   network/v1.yaml: Excluded DAG
   vdr/v1.yaml: Excluded did:nuts
+  monitoring/v1.yaml: Implemented, Rust metrics and live SQL diagnostics
+  crypto/v1.yaml: Implemented
+  crypto/v1.yaml#encryptJwe: Pending VDR key resolution
 config:
+  configfile: Implemented
+  help: Implemented
+  strictmode: Implemented
+  url: Implemented
+  didmethods: web only, default web
+  datadir: Implemented
+  verbosity: Implemented
+  loggerformat: Implemented
+  cpuprofile: Omitted Go profiler
+  crypto.storage: fs or sql (extension), no external KMS
+  crypto.azurekv: Omitted external KMS
+  crypto.external: Omitted deprecated backend
+  crypto.vault: Omitted external KMS
+  http: Implemented
+  http.internal.auth.type: token_v2 or disabled, no legacy token auth
+  http.log: Metadata only, body logging always suppressed
+  http.cache: Pending
+  httpclient.timeout: Implemented
+  internalratelimiter: No DAG writes, upstream limiter inactive for web only
+  pki: Implemented for signed denylist
+  storage.sql.connection: SQLite and PostgreSQL
+  storage.sql.rdsiam: Omitted cloud IAM
+  storage.session: SQL sessions only
+  storage.redis: SQL only
+  tls: Outbound rustls
+  tls.offload: Excluded gRPC
+  tls.certheader: Excluded gRPC
+  tracing: OTLP HTTP traces
+  auth.http.timeout: Omitted legacy option
   network: Excluded DAG
   events: Excluded NATS
   auth.irma: Excluded IRMA
