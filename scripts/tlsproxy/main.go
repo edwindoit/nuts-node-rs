@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +31,36 @@ func must[T any](v T, err error) T {
 		log.Fatal(err)
 	}
 	return v
+}
+
+// sqlx-postgres message/ssl_request.rs uses length 8 and code 80877103.
+// Require mutual TLS before connecting to the disposable test cluster's
+// private Unix socket. Forward the actual PostgreSQL stream unchanged.
+func postgres(client net.Conn, socket string, config *tls.Config) {
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	var request [8]byte
+	if _, err := io.ReadFull(client, request[:]); err != nil || string(request[:]) != "\x00\x00\x00\x08\x04\xd2\x16\x2f" {
+		return
+	}
+	if _, err := client.Write([]byte{'S'}); err != nil {
+		return
+	}
+	secured := tls.Server(client, config)
+	if err := secured.Handshake(); err != nil {
+		return
+	}
+	backend, err := net.DialTimeout("unix", socket, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer backend.Close()
+	_ = client.SetDeadline(time.Now().Add(60 * time.Second))
+	go func() {
+		_, _ = io.Copy(backend, secured)
+		backend.Close()
+	}()
+	_, _ = io.Copy(secured, backend)
 }
 func main() {
 	if len(os.Args) < 3 {
@@ -71,6 +103,26 @@ func main() {
 		log.Fatal(err)
 	}
 	for i, arg := range os.Args[2:] {
+		if strings.HasPrefix(arg, "postgres:") {
+			socket := strings.TrimPrefix(arg, "postgres:")
+			if !filepath.IsAbs(socket) || !strings.HasPrefix(filepath.Base(socket), ".s.PGSQL.") {
+				log.Fatal("expected a disposable PostgreSQL socket")
+			}
+			clients := x509.NewCertPool()
+			clients.AddCert(must(x509.ParseCertificate(root)))
+			config := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{cert}, PrivateKey: key}}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clients}
+			listener := listeners[i]
+			go func() {
+				slots := make(chan struct{}, 16)
+				for {
+					slots <- struct{}{}
+					conn := must(listener.Accept())
+					go func() { defer func() { <-slots }(); postgres(conn, socket, config) }()
+				}
+			}()
+			continue
+		}
+
 		p := must(strconv.ParseUint(arg, 10, 16))
 		target := must(url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p)))
 		listener := listeners[i]

@@ -28,6 +28,9 @@ fi
 if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     cargo test --locked -p nuts-vcr --test exchange_oracle -- --ignored --nocapture
     python3 scripts/security.py
+    if [ -n "${NUTS_TEST_DATABASE:-}" ] && [ -n "${NUTS_TEST_PG_TOOLS:-}" ]; then
+        python3 scripts/pg_tls.py
+    fi
     python3 scripts/storage.py
     python3 scripts/vdr.py
     python3 scripts/cache.py
