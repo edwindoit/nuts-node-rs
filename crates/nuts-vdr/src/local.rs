@@ -51,6 +51,15 @@ impl Vdr {
         }
         Ok(result)
     }
+    /// Fetch the already serialized document. Test activity *after* selecting
+    /// the latest version, so deactivation never exposes an older live version.
+    /// The version and its key links are committed in the same transaction.
+    pub(super) async fn public_document(&self, did: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT latest.raw
+             FROM (SELECT id,raw FROM did_document_version WHERE did=$1 ORDER BY version DESC LIMIT 1) latest
+             WHERE EXISTS (SELECT 1 FROM did_document_to_verification_method vm WHERE vm.did_document_id=latest.id)")
+            .bind(did).fetch_optional(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?)
+    }
     pub async fn local(&self, did: &str) -> Result<Resolution> {
         let row:Option<(String,i64,i64)>=sqlx::query_as("SELECT raw,CAST(created_at AS BIGINT),CAST(updated_at AS BIGINT) FROM did_document_version WHERE did=$1 ORDER BY version DESC LIMIT 1")
             .bind(did).fetch_optional(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;

@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 sqlx.workspace = true
 humantime.workspace = true
+hyper-util.workspace = true
+tokio-io-timeout.workspace = true
 tokio-util.workspace = true
 nuts-core.workspace = true
 nuts-crypto.workspace = true
@@ -33,3 +35,4 @@ opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
+reqwest.workspace = true

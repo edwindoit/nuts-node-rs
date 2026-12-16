@@ -2,10 +2,12 @@
 //! Shared configuration, wire errors and guarded outbound HTTP.
 mod config;
 mod error;
+mod json;
 mod outbound;
 
 pub use config::{Command, Config};
 pub use error::{Error, Result};
+pub use json::{JsonBody, strict_json};
 pub use outbound::{Outbound, Reply};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

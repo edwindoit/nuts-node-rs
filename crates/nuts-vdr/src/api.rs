@@ -8,7 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use nuts_core::{Error, Result, field, values};
+use nuts_core::{Error, JsonBody, Result, field, values};
 use nuts_crypto::{encrypt, strict_json};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -138,7 +138,7 @@ async fn services(
 async fn create_service(
     State(vdr): State<Vdr>,
     Path(subject): Path<String>,
-    Json(req): Json<Value>,
+    JsonBody(req): JsonBody,
 ) -> Result<Json<Value>> {
     let s = vdr
         .change_service(&subject, None, Some(req))
@@ -149,7 +149,7 @@ async fn create_service(
 async fn update_service(
     State(vdr): State<Vdr>,
     Path((subject, id)): Path<(String, String)>,
-    Json(req): Json<Value>,
+    JsonBody(req): JsonBody,
 ) -> Result<Json<Value>> {
     let s = vdr
         .change_service(&subject, Some(&id), Some(req))
@@ -199,16 +199,16 @@ async fn root(State(vdr): State<Vdr>) -> Response {
     hosted(&vdr, vdr.root_did()).await
 }
 async fn hosted(vdr: &Vdr, did: &str) -> Response {
-    let response = match vdr.local(did).await {
-        Ok(r) => Json(r.document).into_response(),
-        Err(e) if matches!(e.status, StatusCode::NOT_FOUND | StatusCode::CONFLICT) => {
-            StatusCode::NOT_FOUND.into_response()
+    let response = match vdr.public_document(did).await {
+        Ok(Some(document)) => {
+            ([(header::CONTENT_TYPE, "application/json")], document).into_response()
         }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     ([(header::CACHE_CONTROL, "max-age=300")], response).into_response()
 }
-async fn encrypt_jwe(State(vdr): State<Vdr>, Json(mut body): Json<Value>) -> Result<String> {
+async fn encrypt_jwe(State(vdr): State<Vdr>, JsonBody(mut body): JsonBody) -> Result<String> {
     let header = body["headers"].take();
     if !header.is_object() || header.get("kid").is_some() {
         return Err(Error::invalid("missing headers or forbidden kid"));

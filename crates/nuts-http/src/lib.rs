@@ -2,18 +2,19 @@
 //! Listener composition. Only the internal router can contain administrative routes.
 mod access;
 mod monitor;
+mod serve;
 
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use monitor::Monitor;
-use nuts_core::{BODY_LIMIT, Config, Error, Result, field};
+use nuts_core::{BODY_LIMIT, Config, Error, JsonBody, Result, field};
 use nuts_crypto::{KeyStore, decrypt, jwe_header};
 use nuts_pki::Pki;
 use nuts_storage::Store;
@@ -25,8 +26,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -67,7 +68,10 @@ impl Routes {
                     StatusCode::REQUEST_TIMEOUT,
                     Duration::from_secs(35),
                 ))
-                .layer(GlobalConcurrencyLimitLayer::new(512))
+                .layer(middleware::from_fn_with_state(
+                    Arc::new(Semaphore::new(512)),
+                    admit,
+                ))
                 .layer(middleware::from_fn_with_state(monitor.clone(), observe))
         };
         Ok(Self {
@@ -81,17 +85,19 @@ impl Routes {
         let internal = TcpListener::bind(cfg.address("http.internal.address")).await?;
         let public = TcpListener::bind(cfg.address("http.public.address")).await?;
         tracing::info!(internal=%internal.local_addr()?,public=%public.local_addr()?,"listening");
-        let run = |listener, router: Router| {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop.clone().cancelled_owned())
-            .into_future()
-        };
-        tokio::try_join!(run(internal, self.internal), run(public, self.public))?;
+        tokio::join!(
+            serve::serve(internal, self.internal, stop.clone()),
+            serve::serve(public, self.public, stop)
+        );
         Ok(())
     }
+}
+/// Reject excess streams without buffering additional request bodies.
+async fn admit(State(capacity): State<Arc<Semaphore>>, req: Request, next: Next) -> Response {
+    let Ok(_permit) = capacity.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    next.run(req).await
 }
 struct ContextHeaders<'a>(&'a HeaderMap);
 impl Extractor for ContextHeaders<'_> {
@@ -170,14 +176,14 @@ fn crypto(keys: KeyStore) -> Router {
         .route("/internal/crypto/v1/decrypt_jwe", post(decrypt_jwe))
         .with_state(keys)
 }
-async fn sign_jwt(State(keys): State<KeyStore>, Json(body): Json<Value>) -> Result<String> {
+async fn sign_jwt(State(keys): State<KeyStore>, JsonBody(body): JsonBody) -> Result<String> {
     let kid = field(&body, "kid")?;
     if !body["claims"].as_object().is_some_and(|o| !o.is_empty()) {
         return Err(Error::invalid("missing claims").at("SignJwt"));
     }
     keys.get(kid).await?.jwt(kid, &body["claims"])
 }
-async fn sign_jws(State(keys): State<KeyStore>, Json(mut body): Json<Value>) -> Result<String> {
+async fn sign_jws(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) -> Result<String> {
     let mut headers = body["headers"].take();
     if !headers.is_object() {
         return Err(Error::invalid("missing headers"));
@@ -195,7 +201,10 @@ async fn sign_jws(State(keys): State<KeyStore>, Json(mut body): Json<Value>) -> 
         .await?
         .jws(headers, &payload, body["detached"] == true)
 }
-async fn decrypt_jwe(State(keys): State<KeyStore>, Json(body): Json<Value>) -> Result<Json<Value>> {
+async fn decrypt_jwe(
+    State(keys): State<KeyStore>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>> {
     let message = field(&body, "message")?;
     let header = jwe_header(message)?;
     let key = keys.get(field(&header, "kid")?).await?;
@@ -210,6 +219,23 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn rejects_excess_requests_without_waiting_for_a_slot() {
+        let cap = Arc::new(Semaphore::new(1));
+        let router = Router::new()
+            .route("/", axum::routing::get(|| async { "ready" }))
+            .layer(middleware::from_fn_with_state(cap.clone(), admit));
+        let first = cap.acquire().await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(Request::new(Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(first);
+        let response = router.oneshot(Request::new(Body::empty())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
     #[tokio::test]
     async fn exposure_and_limits() {
         let tmp = tempfile::tempdir().unwrap();
@@ -251,6 +277,16 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status().as_u16(), expected, "{path}");
         }
+        let ambiguous = Request::post("/internal/crypto/v1/sign_jwt")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"kid":"secret-value","kid":"other","claims":{"iss":"one"}}"#,
+            ))
+            .unwrap();
+        let reply = routers.internal.clone().oneshot(ambiguous).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("secret-value"));
         let too_large = Request::builder()
             .uri("/internal/crypto/v1/sign_jwt")
             .method("POST")
