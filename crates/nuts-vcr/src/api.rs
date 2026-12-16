@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{OriginalUri, Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     routing::{delete, get, post},
 };
 use nuts_core::{Error, Result, now, values};
@@ -227,14 +227,14 @@ async fn status_list(
     State(v): State<Vcr>,
     OriginalUri(uri): OriginalUri,
     Path((did, page)): Path<(String, i64)>,
-) -> Result<Json<Value>> {
+) -> Result<impl axum::response::IntoResponse> {
     let raw = uri.path().rsplit('/').nth(1).unwrap_or_default();
     let did = if raw.starts_with("did:") && !raw.contains("%25") {
         raw
     } else {
         &did
     };
-    Ok(Json(v.status_list(did, page).await.map_err(|e| {
+    let body = v.status_list(did, page).await.map_err(|e| {
         if e.status == StatusCode::NOT_FOUND {
             Error::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -244,5 +244,6 @@ async fn status_list(
             e
         }
         .at("StatusList")
-    })?))
+    })?;
+    Ok(([(header::CACHE_CONTROL, "max-age=300")], Json(body)))
 }

@@ -50,7 +50,7 @@ config:
   http: Implemented
   http.internal.auth.type: token_v2 or disabled, no legacy token auth
   http.log: Metadata only, body logging always suppressed
-  http.cache: Bounded did:web cache
+  http.cache: Shared byte budget for did:web, OAuth server metadata and status lists
   httpclient.timeout: Implemented
   internalratelimiter: No DAG writes, upstream limiter inactive for web only
   pki: Signed denylist and bounded direct CRL validation

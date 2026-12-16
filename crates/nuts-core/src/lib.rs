@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 //! Shared configuration, wire errors and guarded outbound HTTP.
+mod cache;
 mod config;
 mod error;
 mod json;
 mod outbound;
 
+pub use cache::Cacheable;
 pub use config::{Command, Config};
 pub use error::{Error, Result};
-pub use json::{JsonBody, strict_json};
+pub use json::{JsonBody, json_weight, strict_json};
 pub use outbound::{Outbound, Reply};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

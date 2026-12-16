@@ -23,7 +23,7 @@ fn dependency() -> Error {
     )
 }
 impl Auth {
-    async fn issuance_metadata(&self, issuer: &str) -> Result<(String, Value)> {
+    async fn issuance_metadata(&self, issuer: &str) -> Result<(String, std::sync::Arc<Value>)> {
         let url = self.well_known(issuer, "openid-credential-issuer")?;
         let data = self.0.http.get(url.as_str()).await?.success()?;
         let md = strict_json(&data.body)?;

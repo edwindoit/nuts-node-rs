@@ -2,12 +2,12 @@
 //! index allocation across worker processes. An unused index is never reused.
 use crate::{Credential, Vcr, field, has, id, ld, raw_string};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use nuts_core::{Error, Result, b64, now, timestamp, unb64, values};
+use nuts_core::{Cacheable, Error, Result, b64, now, timestamp, unb64, values};
 use nuts_crypto::strict_json;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
-    sync::Arc,
+    time::Duration,
 };
 use url::Url;
 
@@ -126,7 +126,7 @@ impl Vcr {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.lists.invalidate(entry.url).await;
+        self.http.invalidate_public::<List>(entry.url).await;
         Ok(())
     }
     pub async fn status_list(&self, issuer: &str, page: i64) -> Result<Value> {
@@ -175,7 +175,7 @@ impl Vcr {
         tx.commit().await?;
         Ok(signed)
     }
-    async fn download_list(&self, url: &str) -> Result<Arc<List>> {
+    async fn download_list(&self, url: &str) -> Result<Cacheable<List>> {
         let reply = self.http.get(url).await?.success()?;
         let raw = if reply.body.starts_with(b"ey") {
             Value::String(String::from_utf8(reply.body.to_vec()).map_err(|_| invalid())?)
@@ -196,11 +196,18 @@ impl Vcr {
         let bits = tokio::task::spawn_blocking(move || expand(&data))
             .await
             .map_err(|_| invalid())??;
-        Ok(Arc::new(List {
-            issuer: vc.issuer,
-            bits,
-            expires: vc.expires.unwrap_or_else(|| now() + 60),
-        }))
+        let expires = vc.expires.unwrap_or_else(|| now() + 60);
+        let lifetime = Duration::from_secs(expires.saturating_sub(now()).clamp(0, 60) as u64);
+        let weight = bits.capacity() + vc.issuer.len();
+        Ok(reply.public(
+            List {
+                issuer: vc.issuer,
+                bits,
+                expires,
+            },
+            weight,
+            lifetime,
+        ))
     }
     pub async fn revoked(&self, c: &Credential) -> Result<bool> {
         for status in values(&c.document["credentialStatus"]) {
@@ -221,12 +228,14 @@ impl Vcr {
                 }
             } else {
                 let list = self
-                    .lists
-                    .try_get_with_by_ref(entry.url, self.download_list(entry.url))
-                    .await
-                    .map_err(|e| (*e).clone())?;
-                if list.issuer != c.issuer || list.expires <= now() {
-                    self.lists.invalidate(entry.url).await;
+                    .http
+                    .public_resource(entry.url, self.download_list(entry.url))
+                    .await?;
+                if list.expires <= now() {
+                    self.http.invalidate_public::<List>(entry.url).await;
+                    return Err(invalid());
+                }
+                if list.issuer != c.issuer {
                     return Err(invalid());
                 }
                 if bit(&list.bits, entry.index)? {

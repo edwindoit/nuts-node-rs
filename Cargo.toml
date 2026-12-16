@@ -20,6 +20,7 @@ strip = "debuginfo"
 debug = 1
 
 [workspace.dependencies]
+httpdate = "1"
 nuts-core = { path = "crates/nuts-core" }
 nuts-crypto = { path = "crates/nuts-crypto" }
 nuts-storage = { path = "crates/nuts-storage" }

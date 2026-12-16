@@ -7,17 +7,15 @@ mod service;
 mod x509;
 
 pub use methods::{did_web, web_url};
-use moka::{future::Cache, policy::Expiry};
-use nuts_core::{Config, Error, Outbound, Result, field, timestamp, values};
+use nuts_core::{
+    Cacheable, Config, Error, Outbound, Result, field, json_weight, timestamp, values,
+};
 use nuts_crypto::{Compact, KeyStore, PrivateKey, PublicKey, strict_json};
 use nuts_pki::Pki;
 use nuts_storage::Store;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 pub use x509::validate_x509_assertions;
 
 const DID_CONTEXT: &str = "https://www.w3.org/ns/did/v1";
@@ -34,18 +32,12 @@ const RELATIONS: [&str; 4] = [
 pub struct Resolution {
     pub document: Value,
     pub document_metadata: Value,
-    #[serde(skip)]
-    ttl: Duration,
-    #[serde(skip)]
-    weight: u32,
 }
 impl Resolution {
     fn new(document: Value) -> Self {
         Self {
             document,
             document_metadata: json!({"created":"0001-01-01T00:00:00Z","hash":"0".repeat(64),"txs":null,"deactivated":false}),
-            ttl: Duration::ZERO,
-            weight: 0,
         }
     }
     fn local(document: Value, created: i64, updated: i64) -> Result<Self> {
@@ -58,12 +50,6 @@ impl Resolution {
         Ok(r)
     }
 }
-struct DidExpiry;
-impl Expiry<String, Arc<Resolution>> for DidExpiry {
-    fn expire_after_create(&self, _: &String, v: &Arc<Resolution>, _: Instant) -> Option<Duration> {
-        Some(v.ttl)
-    }
-}
 #[derive(Clone)]
 pub struct Vdr {
     db: Store,
@@ -71,7 +57,6 @@ pub struct Vdr {
     pki: Pki,
     http: Outbound,
     root: String,
-    cache: Cache<String, Arc<Resolution>>,
 }
 pub struct Signer {
     pub did: String,
@@ -80,20 +65,12 @@ pub struct Signer {
 }
 impl Vdr {
     pub fn new(cfg: &Config, db: Store, keys: KeyStore, pki: Pki, http: Outbound) -> Result<Self> {
-        let cache = Cache::builder()
-            .max_capacity(cfg.integer("http.cache.maxbytes"))
-            .weigher(|k: &String, v: &Arc<Resolution>| {
-                v.weight.saturating_add(k.len() as u32 + 256)
-            })
-            .expire_after(DidExpiry)
-            .build();
         Ok(Self {
             db,
             keys,
             pki,
             http,
             root: did_web(cfg.url())?,
-            cache,
         })
     }
     pub fn pki(&self) -> &Pki {
@@ -126,11 +103,7 @@ impl Vdr {
                 {
                     return Ok(Arc::new(self.local(did).await?));
                 }
-                return self
-                    .cache
-                    .try_get_with_by_ref(did, self.fetch_web(did))
-                    .await
-                    .map_err(|e| (*e).clone());
+                return self.http.public_resource(did, self.fetch_web(did)).await;
             }
             "key" => methods::key(did, id)?,
             "jwk" => methods::jwk(did, id)?,
@@ -147,7 +120,7 @@ impl Vdr {
         };
         Ok(Arc::new(Resolution::new(document)))
     }
-    async fn fetch_web(&self, did: &str) -> Result<Arc<Resolution>> {
+    async fn fetch_web(&self, did: &str) -> Result<Cacheable<Resolution>> {
         let mut url = web_url(did)?;
         if url.path() == "/" {
             url.set_path("/.well-known/did.json")
@@ -160,7 +133,11 @@ impl Vdr {
             .http
             .request(reqwest::Method::GET, url.as_str())?
             .timeout(Duration::from_secs(5));
-        let reply = self.http.send(request).await?.success()?;
+        let reply = self
+            .http
+            .send_bounded(request, 1024 * 1024)
+            .await?
+            .success()?;
         let mime = reply
             .headers
             .get("content-type")
@@ -168,12 +145,16 @@ impl Vdr {
             .and_then(|v| v.split(';').next())
             .unwrap_or_default()
             .trim();
-        if !matches!(
-            mime,
-            "application/did+ld+json" | "application/did+json" | "application/json"
-        ) || reply.body.len() > 1024 * 1024
+        if ![
+            "application/did+ld+json",
+            "application/did+json",
+            "application/json",
+        ]
+        .iter()
+        .any(|t| mime.eq_ignore_ascii_case(t))
+            || reply.headers.get_all("content-type").iter().count() != 1
         {
-            return Err(Error::invalid("did:web invalid content type or size"));
+            return Err(Error::invalid("did:web invalid content type"));
         }
         let document = strict_json(&reply.body)?;
         if document["id"] != did {
@@ -184,26 +165,9 @@ impl Vdr {
                 PublicKey::from_jwk(key)?;
             }
         }
-        let mut r = Resolution::new(document);
-        r.weight = reply.body.len() as u32;
-        let directives = reply
-            .headers
-            .get("cache-control")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        for part in directives.split(',').map(str::trim) {
-            if matches!(part, "no-store" | "no-cache" | "private") {
-                r.ttl = Duration::ZERO;
-                break;
-            }
-            if let Some(age) = part
-                .strip_prefix("max-age=")
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                r.ttl = Duration::from_secs(age.min(300))
-            }
-        }
-        Ok(Arc::new(r))
+        let resolution = Resolution::new(document);
+        let weight = json_weight(&resolution.document) + json_weight(&resolution.document_metadata);
+        Ok(reply.public(resolution, weight, Duration::from_secs(300)))
     }
     pub async fn signer(&self, did: &str) -> Result<Signer> {
         let r = self.local(did).await?;

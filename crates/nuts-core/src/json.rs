@@ -64,6 +64,21 @@ impl<'de> Deserialize<'de> for Unique {
         d.deserialize_any(V)
     }
 }
+/// Estimate decoded JSON storage for cache weights. Count backing
+/// allocations as well as payload bytes for large arrays of small values.
+pub fn json_weight(value: &Value) -> usize {
+    let extra = match value {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => a.iter().map(json_weight).sum(),
+        Value::Object(m) => m
+            .iter()
+            .map(|(key, v)| key.capacity() + std::mem::size_of::<String>() + json_weight(v))
+            .sum(),
+        _ => 0,
+    };
+    extra + std::mem::size_of::<Value>()
+}
+
 pub fn strict_json(bytes: &[u8]) -> Result<Value> {
     Ok(serde_json::from_slice::<Unique>(bytes)?.0)
 }

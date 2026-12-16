@@ -100,7 +100,11 @@ async fn refuses_redirects_and_caps_declared_and_chunked_response_sizes() {
 async fn closes_an_unresponsive_connection_on_deadline() {
     let http = client(false).await;
     let (url, server) = peer(b"").await;
-    let err = timeout(Duration::from_secs(3), http.get(&url))
+    let request = http
+        .request(Method::GET, &url)
+        .unwrap()
+        .timeout(Duration::from_secs(30));
+    let err = timeout(Duration::from_secs(3), http.send(request))
         .await
         .unwrap()
         .err()

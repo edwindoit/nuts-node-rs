@@ -5,9 +5,10 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use nuts_core::{Error, Result, SPEC_VERSION, field, now};
+use nuts_core::{Cacheable, Error, Result, SPEC_VERSION, field, json_weight, now};
 use nuts_crypto::strict_json;
 use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
 use url::Url;
 
 use nuts_crypto::IAM_ALGORITHMS as ALGS;
@@ -105,7 +106,13 @@ impl Auth {
         }
         Ok(target)
     }
-    pub(super) async fn metadata(&self, issuer: &str) -> Result<Value> {
+    pub(super) async fn metadata(&self, issuer: &str) -> Result<Arc<Value>> {
+        self.0
+            .http
+            .public_resource(issuer, self.fetch_metadata(issuer))
+            .await
+    }
+    async fn fetch_metadata(&self, issuer: &str) -> Result<Cacheable<Value>> {
         let url = self.well_known(issuer, "oauth-authorization-server")?;
         let reply = self.0.http.get(url.as_str()).await?.success()?;
         let md = strict_json(&reply.body)?;
@@ -126,6 +133,7 @@ impl Auth {
                 )?;
             }
         }
-        Ok(md)
+        let weight = json_weight(&md);
+        Ok(reply.public(md, weight, Duration::from_secs(300)))
     }
 }

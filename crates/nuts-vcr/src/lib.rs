@@ -27,7 +27,6 @@ pub struct Vcr {
     pub contexts: ld::Contexts,
     base: Arc<str>,
     issuance: Arc<openid4vci::Issuance>,
-    lists: moka::future::Cache<String, Arc<status::List>>,
 }
 
 impl Vcr {
@@ -40,10 +39,6 @@ impl Vcr {
             http,
             contexts,
             base: config.url().trim_end_matches('/').into(),
-            lists: moka::future::Cache::builder()
-                .max_capacity(512)
-                .time_to_live(std::time::Duration::from_secs(60))
-                .build(),
         };
         vcr.index_registry().await?;
         Ok(vcr)

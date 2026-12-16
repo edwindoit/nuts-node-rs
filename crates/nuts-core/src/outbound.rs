@@ -147,11 +147,14 @@ impl Injector for TraceHeaders<'_> {
 pub struct Outbound {
     inner: Client,
     policy: Arc<Guard>,
+    timeout: Duration,
+    pub(crate) cache: crate::cache::PublicCache,
 }
 pub struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    pub(crate) anonymous_get: bool,
 }
 impl Reply {
     pub fn success(self) -> Result<Self> {
@@ -177,13 +180,14 @@ impl Outbound {
     }
     pub async fn with_tls(config: &Config, tls: Option<rustls::ClientConfig>) -> Result<Self> {
         let policy = Arc::new(Guard::new(config)?);
+        let timeout = config.duration("httpclient.timeout")?;
         let mut builder = Client::builder()
             .use_rustls_tls()
             .no_proxy()
             .redirect(Policy::none())
             .dns_resolver(Arc::new(SafeDns(policy.clone())))
             .connect_timeout(Duration::from_secs(5))
-            .timeout(config.duration("httpclient.timeout")?)
+            .timeout(timeout)
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(8)
             .user_agent(concat!("nuts-node-rs/", env!("CARGO_PKG_VERSION")));
@@ -205,6 +209,8 @@ impl Outbound {
         Ok(Self {
             inner: builder.build().map_err(|_| Error::internal())?,
             policy,
+            timeout,
+            cache: crate::cache::PublicCache::new(config.integer("http.cache.maxbytes")),
         })
     }
     pub fn validate(&self, url: &str) -> Result<Url> {
@@ -228,6 +234,9 @@ impl Outbound {
             .build()
             .map_err(|_| Error::invalid("invalid HTTP request"))?;
         self.policy.url(req.url())?;
+        // A protocol-specific deadline may tighten the configured bound.
+        let timeout = req.timeout().copied().unwrap_or(self.timeout);
+        *req.timeout_mut() = Some(timeout.min(self.timeout));
         let span = tracing::info_span!(target:"nuts_core::request", "http-client",
             otel.kind="client", http.request.method=%req.method(),
             http.response.status_code=tracing::field::Empty, otel.status_code=tracing::field::Empty);
@@ -247,6 +256,11 @@ impl Outbound {
         result
     }
     async fn execute(&self, req: reqwest::Request, limit: usize) -> Result<Reply> {
+        let anonymous_get = req.method() == Method::GET
+            && req.body().is_none()
+            && ["authorization", "cookie", "cache-control", "pragma", "dpop"]
+                .iter()
+                .all(|k| !req.headers().contains_key(*k));
         let mut response = self.inner.execute(req).await.map_err(|e| {
             if e.is_timeout() {
                 Error::upstream("request timed out")
@@ -273,6 +287,7 @@ impl Outbound {
             status: response.status(),
             headers: std::mem::take(response.headers_mut()),
             body: body.freeze(),
+            anonymous_get,
         })
     }
 }
