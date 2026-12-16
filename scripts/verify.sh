@@ -21,6 +21,7 @@ fi
 if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     python3 scripts/vdr.py
     python3 scripts/vcr.py
+    python3 scripts/discovery.py
     if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-offer-driver" ]; then
         cargo build --locked -p nuts-node --example offer
         python3 scripts/issuance.py

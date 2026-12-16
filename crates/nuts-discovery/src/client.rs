@@ -1,0 +1,301 @@
+use super::{Delta, Discovery, MAX_DELTA, MAX_VP, REGISTRATION, RETRACTION, Service, invalid};
+use futures::{StreamExt, TryStreamExt, stream};
+use nuts_core::{Error, Result, now, random_token, timestamp};
+use nuts_crypto::strict_json;
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::{MissedTickBehavior, interval};
+use url::Position;
+
+fn failed() -> Error {
+    Error::precondition(
+        "registration of Verifiable Presentation on remote Discovery Service failed",
+    )
+}
+
+impl Discovery {
+    fn request(&self, s: &Service, method: Method) -> Result<RequestBuilder> {
+        let host = &s.endpoint[Position::BeforeHost..Position::AfterPort];
+        Ok(self
+            .0
+            .http
+            .request(method, s.endpoint.as_str())?
+            .header("X-Forwarded-Host", host)
+            .header("X-Nuts-Discovery-Forwarded", "1"))
+    }
+    pub(super) async fn publish(&self, s: &Service, raw: &Value) -> Result<()> {
+        if raw.as_str().is_none_or(|t| t.len() > MAX_VP) {
+            return Err(invalid());
+        }
+        let result = self
+            .0
+            .http
+            .send(self.request(s, Method::POST)?.json(raw))
+            .await?;
+        match result.status {
+            StatusCode::CREATED => Ok(()),
+            StatusCode::BAD_REQUEST => Err(invalid()),
+            _ => Err(Error::upstream("discovery server rejected registration")),
+        }
+    }
+
+    pub(super) async fn fetch(&self, s: &Service, after: i64) -> Result<Delta> {
+        let req = self.request(s, Method::GET)?.query(&[("timestamp", after)]);
+        let result = self.0.http.send_bounded(req, MAX_DELTA).await?.success()?;
+        let delta: Delta = serde_json::from_value(strict_json(&result.body)?)?;
+        if delta.seed.len() > 36
+            || (delta.timestamp > 0 && delta.seed.is_empty())
+            || !(0..=i32::MAX as i64).contains(&delta.timestamp)
+            || delta.entries.len() > 8192
+            || delta
+                .entries
+                .iter()
+                .any(|(t, v)| *t <= after || *t > delta.timestamp || v.len() > MAX_VP)
+        {
+            return Err(Error::upstream("invalid discovery delta"));
+        }
+        Ok(delta)
+    }
+
+    /// Validate the whole page before committing the cursor. A failed or partial
+    /// download is retried, and a new seed is always read from the beginning.
+    pub(super) async fn sync(&self, s: &Service) -> Result<()> {
+        if s.served {
+            return Ok(());
+        }
+        let _poll = s.polling.lock().await;
+        let prior = self.cursor(s).await?;
+        let mut page = self.fetch(s, prior.1).await?;
+        if page.seed == prior.0 {
+            if page.timestamp < prior.1 {
+                return Err(Error::upstream("discovery clock moved backwards"));
+            }
+            if page.timestamp == prior.1 {
+                return Ok(());
+            }
+        } else if prior.1 > 0 {
+            page = self.fetch(s, 0).await?;
+        }
+        let records = stream::iter(page.entries.into_iter().map(|(when, raw)| async move {
+            self.verify(s, Value::String(raw))
+                .await
+                .map(|vp| (when, vp))
+        }))
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await?;
+        self.apply(s, prior, &page.seed, page.timestamp, records)
+            .await
+    }
+
+    async fn build(
+        &self,
+        s: &Service,
+        did: &str,
+        parameters: Value,
+        target: Option<&str>,
+    ) -> Result<Value> {
+        if !s.accepts(did) {
+            return Err(failed());
+        }
+        let mut lifetime = (s.max_lifetime - 1).max(1);
+        let mut options =
+            json!({"format":"jwt_vp","includeHolder":true,"domain":s.id,"nonce":random_token()});
+        let selected = if let Some(target) = target {
+            options["type"] = RETRACTION.into();
+            options["additionalClaims"] = json!({"retract_jti":target});
+            vec![]
+        } else {
+            let mut candidates = self.0.vcr.wallet(did, true).await?;
+            candidates.push(self.0.vcr.self_attested(did, REGISTRATION, parameters)?);
+            let chosen = s.definition.select(&candidates)?.credentials(&candidates)?;
+            for c in &chosen {
+                if let Some(expiry) = c.expires {
+                    lifetime = lifetime.min(expiry - now())
+                }
+            }
+            chosen
+        };
+        options["expires"] = timestamp(now() + lifetime)?.into();
+        self.0.vcr.present(did, &selected, &options).await
+    }
+    async fn activate_locked(
+        &self,
+        s: &Service,
+        subject: &str,
+        did: &str,
+        params: Value,
+    ) -> Result<()> {
+        let vp = self
+            .build(s, did, params.clone(), None)
+            .await
+            .map_err(|_| failed())?;
+        let inspected = self.verify(s, vp).await.map_err(|_| failed())?;
+        let remaining = inspected.expires - now();
+        if s.served {
+            self.store_server(s, inspected)
+                .await
+                .map_err(|_| failed())?;
+        } else {
+            self.publish(s, &inspected.vp.raw)
+                .await
+                .map_err(|_| failed())?;
+        }
+        let next = now() + (remaining * 45 / 100).max(1);
+        let mut tx = self.0.db.begin().await?;
+        sqlx::query("INSERT INTO discovery_presentation_refresh(service_id,subject_id,parameters,next_refresh)
+            VALUES($1,$2,$3,$4) ON CONFLICT(service_id,subject_id) DO UPDATE SET parameters=excluded.parameters,next_refresh=excluded.next_refresh")
+            .bind(&s.id).bind(subject).bind(params.to_string()).bind(next).execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM discovery_presentation_error WHERE service_id=$1 AND subject_id=$2",
+        )
+        .bind(&s.id)
+        .bind(subject)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn activate(
+        &self,
+        s: &Service,
+        subject: &str,
+        mut params: Value,
+    ) -> Result<()> {
+        let did = self.0.vcr.vdr.subject_did(subject).await?;
+        let _publish = s.publishing.lock().await;
+        params
+            .as_object_mut()
+            .ok_or_else(|| Error::invalid("invalid registration parameters"))?
+            .entry("authServerURL")
+            .or_insert_with(|| format!("{}/oauth2/{subject}", self.0.base).into());
+        self.activate_locked(s, subject, &did, params).await?;
+        if self.sync(s).await.is_err() {
+            tracing::warn!("registered, local discovery sync requires retry")
+        }
+        Ok(())
+    }
+    async fn forget(&self, s: &Service, subject: &str) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM discovery_presentation_refresh WHERE service_id=$1 AND subject_id=$2",
+        )
+        .bind(&s.id)
+        .bind(subject)
+        .execute(self.0.db.pool())
+        .await?;
+        Ok(())
+    }
+    pub(super) async fn deactivate(&self, s: &Service, subject: &str) -> Result<()> {
+        let did = self.0.vcr.vdr.subject_did(subject).await?;
+        let _publish = s.publishing.lock().await;
+        self.forget(s, subject).await?;
+        if !s.accepts(&did) {
+            return Err(failed());
+        }
+        if !s.served && self.sync(s).await.is_err() {
+            return Err(failed());
+        }
+        if let Some((id, _)) = self.current(s, &did).await? {
+            let vp = self
+                .build(s, &did, Value::Null, Some(&id))
+                .await
+                .map_err(|_| failed())?;
+            self.register(s, vp).await.map_err(|_| failed())?;
+            if self.sync(s).await.is_err() {
+                tracing::warn!("retracted, local discovery sync requires retry")
+            }
+        }
+        Ok(())
+    }
+    async fn refresh(&self, s: &Service) -> Result<()> {
+        let _publish = s.publishing.lock().await;
+        let due: Vec<(String, String)> = sqlx::query_as(
+            "SELECT subject_id,COALESCE(parameters,'{}') FROM discovery_presentation_refresh
+            WHERE service_id=$1 AND next_refresh<=$2 ORDER BY next_refresh,subject_id LIMIT 256",
+        )
+        .bind(&s.id)
+        .bind(now())
+        .fetch_all(self.0.db.pool())
+        .await?;
+        for (subject, params) in due {
+            let did = match self.0.vcr.vdr.subject_did(&subject).await {
+                Ok(did) if s.accepts(&did) => did,
+                Ok(_)
+                | Err(Error {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => {
+                    self.forget(s, &subject).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let parameters = serde_json::from_str(&params)?;
+            if self
+                .activate_locked(s, &subject, &did, parameters)
+                .await
+                .is_err()
+            {
+                sqlx::query("INSERT INTO discovery_presentation_error(service_id,subject_id,error,last_occurrence)
+                    VALUES($1,$2,$3,$4) ON CONFLICT(service_id,subject_id) DO UPDATE SET error=excluded.error,last_occurrence=excluded.last_occurrence")
+                    .bind(&s.id).bind(&subject).bind("failed to refresh Verifiable Presentation").bind(now()).execute(self.0.db.pool()).await?;
+                sqlx::query("UPDATE discovery_presentation_refresh SET next_refresh=$1 WHERE service_id=$2 AND subject_id=$3")
+                    .bind(now()+1).bind(&s.id).bind(&subject).execute(self.0.db.pool()).await?;
+            }
+        }
+        Ok(())
+    }
+    async fn revalidate(&self, s: &Service) -> Result<()> {
+        let mut cursor = String::new();
+        loop {
+            let rows: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT id,presentation_raw,CAST(validated AS BIGINT) FROM discovery_presentation
+                WHERE service_id=$1 AND id>$2 AND presentation_expiration>$3 ORDER BY id LIMIT 64",
+            )
+            .bind(&s.id)
+            .bind(&cursor)
+            .bind(now())
+            .fetch_all(self.0.db.pool())
+            .await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for (id, raw, previous) in rows {
+                let valid = i64::from(self.verify(s, raw.into()).await.is_ok());
+                if valid != previous {
+                    sqlx::query("UPDATE discovery_presentation SET validated=$1 WHERE id=$2")
+                        .bind(valid)
+                        .bind(&id)
+                        .execute(self.0.db.pool())
+                        .await?;
+                }
+                cursor = id;
+            }
+        }
+    }
+    pub async fn maintain(self) {
+        if self.0.services.is_empty() || self.0.interval.is_zero() {
+            return;
+        }
+        let mut clock = interval(self.0.interval.max(Duration::from_millis(50)));
+        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            clock.tick().await;
+            for service in self.0.services.values() {
+                if self.refresh(service).await.is_err() {
+                    tracing::warn!("discovery refresh failed")
+                }
+                if self.sync(service).await.is_err() {
+                    tracing::warn!("discovery sync failed")
+                }
+                if self.revalidate(service).await.is_err() {
+                    tracing::warn!("discovery revalidation failed")
+                }
+            }
+            if self.prune().await.is_err() {
+                tracing::warn!("discovery pruning failed")
+            }
+        }
+    }
+}

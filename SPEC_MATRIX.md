@@ -19,6 +19,8 @@ Local issuer, wallet and distributed registry views are separate. The registry s
 
 OpenID4VCI uses the DID's `node-http-services-baseurl` service. There is no certificate-derived identifier fallback. Metadata advertises web binding and the actual Nuts context in place of the two historical did:nuts templates. Upstream starts automatic offers only when publishing to the legacy network. The Rust library and the `offer` example start them explicitly without adding an HTTP operation. The Go test driver calls the pinned public OfferCredential method over stdin on its own server. Both use the normal public token, proof and credential handlers. Authorization credentials go to the registry. Organization credentials also go to the wallet.
 
+Discovery signs JWT presentations, including a self-attested registration credential when selected by the service definition. Servers reject replay even after a replacement. They serve deltas up to 10 MiB per page. Clients authenticate the complete page before updating the database. A failed page keeps the previous cursor for retry. A change of seed causes a full reload. Renewal is scheduled at 45% of the actual presentation lifetime. The client shortens the lifetime to respect the earliest credential expiry. A zero interval disables polling. Positive intervals have a 50 ms lower bound. Search binds up to 32 filters against one credential, treats SQL wildcard characters as literals and limits output to 20 MiB.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
@@ -94,18 +96,18 @@ OpenID4VCI uses the DID's `node-http-services-baseurl` service. There is no cert
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /discovery/{serviceID}` | getPresentations | Pending |
-| `POST /discovery/{serviceID}` | registerPresentation | Pending |
+| `GET /discovery/{serviceID}` | getPresentations | Signed registration, retraction, forwarding and deltas |
+| `POST /discovery/{serviceID}` | registerPresentation | Signed registration, retraction, forwarding and deltas |
 
 ### `discovery/v1.yaml`
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /internal/discovery/v1` | getServices | Pending |
-| `GET /internal/discovery/v1/{serviceID}` | searchPresentations | Pending |
-| `GET /internal/discovery/v1/{serviceID}/{subjectID}` | getServiceActivation | Pending |
-| `POST /internal/discovery/v1/{serviceID}/{subjectID}` | activateServiceForSubject | Pending |
-| `DELETE /internal/discovery/v1/{serviceID}/{subjectID}` | deactivateServiceForSubject | Pending |
+| `GET /internal/discovery/v1` | getServices | Activation, refresh, revalidation, expiry and search |
+| `GET /internal/discovery/v1/{serviceID}` | searchPresentations | Activation, refresh, revalidation, expiry and search |
+| `GET /internal/discovery/v1/{serviceID}/{subjectID}` | getServiceActivation | Activation, refresh, revalidation, expiry and search |
+| `POST /internal/discovery/v1/{serviceID}/{subjectID}` | activateServiceForSubject | Activation, refresh, revalidation, expiry and search |
+| `DELETE /internal/discovery/v1/{serviceID}/{subjectID}` | deactivateServiceForSubject | Activation, refresh, revalidation, expiry and search |
 
 ### `monitoring/v1.yaml`
 
@@ -220,10 +222,10 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `crypto.vault.token` | Omitted external KMS |
 | `datadir` | Implemented |
 | `didmethods` | web only, default web |
-| `discovery.client.refresh_interval` | Pending |
-| `discovery.client.refreshinterval` | Pending |
-| `discovery.definitions.directory` | Pending |
-| `discovery.server.ids` | Pending |
+| `discovery.client.refresh_interval` | Implemented |
+| `discovery.client.refreshinterval` | Implemented |
+| `discovery.definitions.directory` | Implemented |
+| `discovery.server.ids` | Implemented |
 | `events.nats.hostname` | Excluded NATS |
 | `events.nats.port` | Excluded NATS |
 | `events.nats.storagedir` | Excluded NATS |

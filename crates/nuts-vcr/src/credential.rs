@@ -388,6 +388,24 @@ impl Vcr {
     }
     /// The issuer and subject are authenticated by the *enclosing* signed
     /// presentation. This path is never used for standalone credentials.
+    /// Construct a claim to embed in an authenticated holder presentation.
+    /// This does not produce an independently verifiable credential.
+    pub fn self_attested(
+        &self,
+        holder: &str,
+        kind: &str,
+        mut subject: Value,
+    ) -> Result<Credential> {
+        if !subject.is_object() || subject.get("id").is_some_and(|s| s != holder) {
+            return Err(Error::invalid("invalid self-attested subject"));
+        }
+        subject["id"] = holder.into();
+        let issued = nuts_core::now();
+        let raw = json!({"@context":[ld::VC,ld::NUTS],"type":["VerifiableCredential",kind],
+            "id":uuid::Uuid::new_v4().to_string(),"issuanceDate":nuts_core::timestamp(issued)?,
+            "issuer":holder,"credentialSubject":subject});
+        self.holder_assertion(&raw, holder, issued)
+    }
     pub(crate) fn holder_assertion(
         &self,
         raw: &Value,

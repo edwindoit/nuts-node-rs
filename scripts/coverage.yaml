@@ -9,11 +9,14 @@ api:
   vcr/vcr_v2.yaml#searchVCs: Distributed registry, compact contexts
   vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service binding
   auth/iam.partial.yaml#statusList: Signed StatusList2021
+  discovery/server.yaml: Signed registration, retraction, forwarding and deltas
+  discovery/v1.yaml: Activation, refresh, revalidation, expiry and search
   vdr/v2.yaml: Implemented, web subjects
 config:
   configfile: Implemented
   help: Implemented
   strictmode: Implemented
+  discovery: Implemented
   vcr.openid4vci: Implemented
   jsonld.contexts: Pinned built-ins, local mappings and explicit remote allowlist
   url: Implemented

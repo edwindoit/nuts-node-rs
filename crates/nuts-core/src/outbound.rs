@@ -204,6 +204,11 @@ impl Outbound {
         self.send(self.request(Method::GET, url)?).await
     }
     pub async fn send(&self, request: RequestBuilder) -> Result<Reply> {
+        self.send_bounded(request, BODY_LIMIT).await
+    }
+    /// Individual protocols may raise the default cap for large, bounded pages.
+    pub async fn send_bounded(&self, request: RequestBuilder, limit: usize) -> Result<Reply> {
+        let limit = limit.min(10 * 1024 * 1024);
         let req = request
             .build()
             .map_err(|_| Error::invalid("invalid HTTP request"))?;
@@ -216,7 +221,7 @@ impl Outbound {
             }
         })?;
         let len = response.content_length().unwrap_or_default();
-        if len > BODY_LIMIT as u64 {
+        if len > limit as u64 {
             return Err(Error::upstream("response exceeds limit"));
         }
         let mut body = BytesMut::with_capacity(len as usize);
@@ -225,7 +230,7 @@ impl Outbound {
             .await
             .map_err(|_| Error::upstream("invalid HTTP response"))?
         {
-            if body.len() + chunk.len() > BODY_LIMIT {
+            if body.len() + chunk.len() > limit {
                 return Err(Error::upstream("response exceeds limit"));
             }
             body.extend_from_slice(&chunk);

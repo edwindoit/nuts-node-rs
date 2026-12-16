@@ -10,3 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+nuts-core.workspace = true
+nuts-storage.workspace = true
+nuts-vcr.workspace = true
+nuts-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+url.workspace = true
+futures.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+sqlx.workspace = true
+[dev-dependencies]
+tempfile.workspace = true
+nuts-pki.workspace = true
+nuts-vdr.workspace = true

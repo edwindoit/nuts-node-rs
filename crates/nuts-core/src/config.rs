@@ -153,7 +153,9 @@ impl Config {
     pub fn duration(&self, key: &str) -> Result<Duration> {
         humantime::parse_duration(self.get(key))
             .ok()
-            .filter(|v| !v.is_zero() && v.as_secs() <= 86400)
+            .filter(|v| {
+                (!v.is_zero() || key == "discovery.client.refreshinterval") && v.as_secs() <= 86400
+            })
             .ok_or_else(|| Error::invalid(format!("invalid duration for {key}")))
     }
     pub fn address(&self, key: &str) -> String {

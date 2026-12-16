@@ -46,14 +46,18 @@ async fn serve(config: Arc<Config>) -> Result<()> {
         outbound.clone(),
     )?;
     let vcr = nuts_vcr::Vcr::new(&config, db.clone(), vdr.clone(), outbound.clone()).await?;
+    let discovery =
+        nuts_discovery::Discovery::new(&config, db.clone(), vcr.clone(), outbound.clone()).await?;
     let routes = Routes::default()
         .merge(vdr.internal(), vdr.public())
         .merge(vcr.internal(), vcr.public())
+        .merge(discovery.internal(), discovery.public())
         .assemble(config.clone(), db.clone(), keys, pki.clone())
         .await?;
     let stop = CancellationToken::new();
     let signal = tokio::spawn(shutdown(stop.clone()));
     let refresh = tokio::spawn(pki.maintain(bootstrap));
+    let poll = tokio::spawn(discovery.maintain());
     let cleanup = tokio::spawn({
         let db = db.clone();
         async move {
@@ -70,6 +74,7 @@ async fn serve(config: Arc<Config>) -> Result<()> {
     stop.cancel();
     signal.abort();
     refresh.abort();
+    poll.abort();
     cleanup.abort();
     db.pool().close().await;
     Ok(outcome?)
