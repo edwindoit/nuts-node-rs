@@ -74,9 +74,9 @@ pub(super) async fn definition(
     RawQuery(raw): RawQuery,
 ) -> OAuthResult<Response> {
     let params = form_data(raw.as_deref().unwrap_or_default().as_bytes())?;
-    let scope = params["scope"]
-        .as_str()
-        .ok_or_else(|| OAuth::invalid("scope is required"))?;
+    let Some(scope) = params["scope"].as_str() else {
+        return Ok(Error::required_query("scope").into_response());
+    };
     if scope.is_empty() {
         return Ok(cached(Json(json!({"id":"","input_descriptors":null}))));
     }

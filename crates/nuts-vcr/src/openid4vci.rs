@@ -103,7 +103,7 @@ struct Grant {
 }
 #[derive(Deserialize)]
 struct OfferQuery {
-    credential_offer: String,
+    credential_offer: Option<String>,
 }
 fn failure(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({"error":code}))).into_response()
@@ -535,14 +535,17 @@ async fn credential(
     }
 }
 async fn offer(State(v): State<Vcr>, Path(did): Path<String>, RawQuery(q): RawQuery) -> Response {
+    let query = serde_urlencoded::from_str::<OfferQuery>(q.as_deref().unwrap_or_default());
+    let Ok(OfferQuery {
+        credential_offer: Some(raw),
+    }) = query
+    else {
+        return Error::required_query("credential_offer").into_response();
+    };
     if v.vci_identifier(&did, true).await.is_err() {
         return not_found();
     }
-    let Ok(query) = serde_urlencoded::from_str::<OfferQuery>(q.as_deref().unwrap_or_default())
-    else {
-        return bad("invalid_request");
-    };
-    let Ok(offer) = strict_json(query.credential_offer.as_bytes()) else {
+    let Ok(offer) = strict_json(raw.as_bytes()) else {
         return bad("invalid_request");
     };
     let Some([one]) = offer["credentials"].as_array().map(Vec::as_slice) else {

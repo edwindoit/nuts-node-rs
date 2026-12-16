@@ -201,8 +201,10 @@ impl Vcr {
         query: &Value,
         allow_untrusted: bool,
     ) -> Result<Vec<Credential>> {
+        let empty = json!({});
+        let query = if query.is_null() { &empty } else { query };
         if !query.is_object()
-            || query.get("@context").is_none()
+            || (query != &empty && query.get("@context").is_none())
             || query["credentialSubject"]
                 .as_array()
                 .is_some_and(|s| s.len() > 1)

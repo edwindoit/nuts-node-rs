@@ -78,6 +78,7 @@ def exchange(a,b,issuer,holder,name,fmt):
     by_id=quote(cid,safe="")
     assert vc in [r["verifiableCredential"] for r in a.internal(search)["verifiableCredentials"]]
     a.internal(B+"/issuer/vc/"+by_id,"DELETE",status=204)
+    a.internal(B+"/issuer/vc/"+by_id,"DELETE",status=409)
     verify(a,"vc",vc,False)
     listed=a.public(urlsplit(status["statusListCredential"]).path)
     verify(b,"vc",listed)
@@ -102,7 +103,10 @@ def local(node):
     assert sorted(int(claims(v)["vc"]["credentialStatus"][0]["statusListIndex"]) for v in creds)==list(range(12))
     item=creds[0]
     load(node,name,item)
-    node.internal(B+"/issuer/vc/"+quote(claims(item)["jti"],safe=""),"DELETE",status=204)
+    url=B+"/issuer/vc/"+quote(claims(item)["jti"],safe="")
+    with ThreadPoolExecutor(8) as pool:
+        results=list(pool.map(lambda _:node.internal(url,"DELETE",status=None,raw=True)[0],range(12)))
+    assert results.count(204)==1 and results.count(409)==11
     assert node.internal(B+"/holder/"+name+"/vc")==[]
     load(node,name,item,400)
     trust=B+"/verifier/trust"

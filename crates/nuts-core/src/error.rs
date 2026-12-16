@@ -28,6 +28,13 @@ impl Error {
     pub fn invalid(msg: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, msg)
     }
+    /// Missing required query fields are rejected before the protocol handler.
+    pub fn required_query(name: &'static str) -> Self {
+        Self::invalid(format!(
+            "Invalid format for parameter {name}: query parameter '{name}' is required"
+        ))
+        .at("Operation")
+    }
     pub fn missing(msg: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::NOT_FOUND, msg)
     }

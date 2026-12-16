@@ -19,6 +19,8 @@ if cargo tree -e normal --workspace --locked | grep -Eq ' (openssl(-sys)?|native
     exit 1
 fi
 if [ -x "${ORACLE:-/tmp/nuts-tools/nuts}" ]; then
+    python3 scripts/matrix.py --check
+    python3 scripts/contracts.py
     python3 scripts/ops.py
 fi
 if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then

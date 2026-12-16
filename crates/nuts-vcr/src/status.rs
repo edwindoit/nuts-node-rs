@@ -101,11 +101,14 @@ impl Vcr {
         )
     }
     pub async fn revoke(&self, credential_id: &str) -> Result<()> {
+        if !credential_id.starts_with("did:") {
+            return Err(Error::invalid("invalid credential ID"));
+        }
         let c = self.issued(credential_id).await?;
         let entry = Entry::parse(
             values(&c.document["credentialStatus"])
                 .first()
-                .ok_or_else(|| Error::invalid("credential has no revocation status"))?,
+                .ok_or_else(|| Error::invalid("credential contains no (relevant) status"))?,
         )?;
         let mut tx = self.db.begin().await?;
         let locked=sqlx::query("UPDATE status_list SET last_issued_index=last_issued_index WHERE subject_id=$1 AND issuer=$2 AND last_issued_index>=$3")
@@ -113,8 +116,11 @@ impl Vcr {
         if locked.rows_affected() != 1 {
             return Err(missing());
         }
-        sqlx::query("INSERT INTO status_list_entry(status_list_credential,status_list_index,credential_id,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO status_list_entry(status_list_credential,status_list_index,credential_id,created_at) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
             .bind(entry.url).bind(entry.index as i64).bind(credential_id).bind(now()).execute(&mut *tx).await?;
+        if inserted.rows_affected() != 1 {
+            return Err(Error::conflict("credential is revoked"));
+        }
         sqlx::query("DELETE FROM status_list_credential WHERE subject_id=$1")
             .bind(entry.url)
             .execute(&mut *tx)

@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
-use nuts_core::{Error, Result, now};
+use nuts_core::{Error, Result, now, values};
 use nuts_crypto::strict_json;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -78,26 +78,45 @@ async fn search(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
 }
 #[derive(Deserialize)]
 struct Search {
-    issuer: String,
+    issuer: Option<String>,
     #[serde(rename = "credentialType")]
-    kind: String,
+    kind: Option<String>,
     subject: Option<String>,
 }
-async fn search_issued(State(v): State<Vcr>, Query(q): Query<Search>) -> Result<Json<Value>> {
-    let records = v
-        .issued_by(&q.issuer, &q.kind, q.subject.as_deref())
-        .await?;
+async fn search_issued(
+    State(v): State<Vcr>,
+    query: std::result::Result<Query<Search>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>> {
+    let Query(q) = query.map_err(|_| Error::invalid("invalid credential search query"))?;
+    let kind = q
+        .kind
+        .ok_or_else(|| Error::required_query("credentialType"))?;
+    let issuer = q.issuer.ok_or_else(|| Error::required_query("issuer"))?;
+    let records = v.issued_by(&issuer, &kind, q.subject.as_deref()).await?;
     Ok(Json(v.results(records).await?))
 }
 async fn revoke(State(v): State<Vcr>, Path(id): Path<String>) -> Result<StatusCode> {
     v.revoke(&id).await.map_err(|e| e.at("RevokeVC"))?;
     Ok(StatusCode::NO_CONTENT)
 }
+fn evidence<'a>(request: &'a Value, key: &str) -> Result<Option<&'a Value>> {
+    let request = request
+        .as_object()
+        .ok_or_else(|| Error::invalid("expected a verification request"))?;
+    match request.get(key) {
+        Some(Value::String(jwt)) if jwt.split('.').count() == 3 => {}
+        Some(Value::Object(_)) | None => {}
+        _ => return Err(Error::invalid("expected a JWT or linked data object").at("Operation")),
+    }
+    Ok(request.get(key))
+}
 async fn verify_vc(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
-    let raw = request
-        .get("verifiableCredential")
-        .ok_or_else(|| Error::invalid("missing credential"))?;
+    let Some(raw) = evidence(&request, "verifiableCredential")? else {
+        return Ok(Json(
+            json!({"validity":false,"message":"validation failed: type 'VerifiableCredential' is required"}),
+        ));
+    };
     // The pinned verifier only gates did:nuts credentials on local trust.
     Ok(Json(match v.verify_credential(raw, now()).await {
         Ok(_) => json!({"validity":true}),
@@ -106,10 +125,23 @@ async fn verify_vc(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
 }
 async fn verify_vp(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
-    let raw = request
-        .get("verifiablePresentation")
-        .ok_or_else(|| Error::invalid("missing presentation"))?;
+    let raw = evidence(&request, "verifiablePresentation")?;
     let at = time_field(&request, "validAt")?.unwrap_or_else(now);
+    // In v6.2.23 signer extraction precedes the verification result.
+    let raw = raw.ok_or_else(|| {
+        Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot determine subject of VP: unsupported presentation format: ",
+        )
+        .at("VerifyVP")
+    })?;
+    if raw.is_object() && values(&raw["proof"]).len() != 1 {
+        return Err(Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot determine subject of VP: presentation should have exactly 1 proof",
+        )
+        .at("VerifyVP"));
+    }
     let result = if request["verifyCredentials"] == false {
         v.proof_only(raw, at).await
     } else {
@@ -195,9 +227,15 @@ async fn status_list(
     } else {
         &did
     };
-    Ok(Json(
-        v.status_list(did, page)
-            .await
-            .map_err(|e| e.at("StatusList"))?,
-    ))
+    Ok(Json(v.status_list(did, page).await.map_err(|e| {
+        if e.status == StatusCode::NOT_FOUND {
+            Error::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "status list: credential not found",
+            )
+        } else {
+            e
+        }
+        .at("StatusList")
+    })?))
 }
