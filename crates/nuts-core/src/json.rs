@@ -4,66 +4,97 @@ use axum::{
     Json,
     extract::{FromRequest, Request},
 };
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
 
 /// JSON maps must not contain duplicate keys. Two JOSE implementations
 /// choosing different occurrences could disagree about issuer or audience.
 struct Unique(Value);
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Unique;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("JSON")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Null))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut arr = Vec::new();
-                while let Some(Unique(v)) = seq.next_element()? {
-                    arr.push(v)
-                }
-                Ok(Unique(Value::Array(arr)))
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut obj = serde_json::Map::new();
-                while let Some(k) = map.next_key::<String>()? {
-                    if obj.contains_key(&k) {
-                        return Err(de::Error::custom("duplicate member"));
-                    }
-                    obj.insert(k, map.next_value::<Unique>()?.0);
-                }
-                Ok(Unique(Value::Object(obj)))
-            }
+const MAX_NODES: usize = 65_536;
+const MAX_DEPTH: usize = 64;
+
+/// A byte limit alone allows a tiny JSON array to allocate millions of
+/// values. Charge each value while deserializing, before allocating it.
+struct ReadValue<'a> {
+    remaining: &'a mut usize,
+    depth: usize,
+}
+impl ReadValue<'_> {
+    fn child(&mut self) -> ReadValue<'_> {
+        ReadValue {
+            remaining: self.remaining,
+            depth: self.depth + 1,
         }
-        d.deserialize_any(V)
     }
 }
+impl<'de> DeserializeSeed<'de> for ReadValue<'_> {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Value, D::Error> {
+        if self.depth > MAX_DEPTH || *self.remaining == 0 {
+            return Err(de::Error::custom("JSON complexity limit"));
+        }
+        *self.remaining -= 1;
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for ReadValue<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(value) = seq.next_element_seed(self.child())? {
+            items.push(value);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> std::result::Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(de::Error::custom("duplicate member"));
+            }
+            let value = map.next_value_seed(self.child())?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut remaining = MAX_NODES;
+        ReadValue {
+            remaining: &mut remaining,
+            depth: 0,
+        }
+        .deserialize(d)
+        .map(Unique)
+    }
+}
+
 /// Estimate decoded JSON storage for cache weights. Count backing
 /// allocations as well as payload bytes for large arrays of small values.
 pub fn json_weight(value: &Value) -> usize {
@@ -93,6 +124,25 @@ impl<S: Send + Sync> FromRequest<S> for JsonBody {
         let Json(Unique(value)) = Json::<Unique>::from_request(request, state)
             .await
             .map_err(|rejection| Error::new(rejection.status(), "invalid JSON request"))?;
+        if !value.is_object() {
+            return Err(Error::invalid("expected JSON object"));
+        }
         Ok(Self(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_duplicates_and_bounds_nested_input() {
+        let nested = |n| format!("{}0{}", "[".repeat(n), "]".repeat(n));
+        assert!(strict_json(nested(MAX_DEPTH).as_bytes()).is_ok());
+        assert!(strict_json(nested(MAX_DEPTH + 1).as_bytes()).is_err());
+        assert!(strict_json(br#"{"a":[{"key":1,"ke\u0079":2}]}"#).is_err());
+        assert!(strict_json(b"{} {}").is_err());
+        let seq = |n| format!("[{}0]", "0,".repeat(n));
+        assert!(strict_json(seq(MAX_NODES - 2).as_bytes()).is_ok());
+        assert!(strict_json(seq(MAX_NODES - 1).as_bytes()).is_err());
     }
 }

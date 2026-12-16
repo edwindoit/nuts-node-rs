@@ -226,7 +226,10 @@ async fn sign_jwt(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) ->
     keys.get(kid).await?.jwt(kid, &body["claims"])
 }
 async fn sign_jws(State(keys): State<KeyStore>, JsonBody(mut body): JsonBody) -> Result<String> {
-    let mut headers = body["headers"].take();
+    let mut headers = body
+        .get_mut("headers")
+        .map(Value::take)
+        .ok_or_else(|| Error::invalid("missing headers"))?;
     if !headers.is_object() {
         return Err(Error::invalid("missing headers"));
     }

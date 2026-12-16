@@ -176,6 +176,14 @@ async fn add_method(
     } else {
         strict_json(&body)?
     };
+    if ["assertionKey", "encryptionKey"]
+        .iter()
+        .any(|key| request.get(key).is_some_and(|v| !v.is_boolean()))
+    {
+        return Err(
+            Error::invalid("invalid verification method options").at("AddVerificationMethod")
+        );
+    }
     if request["encryptionKey"] == true {
         return Err(Error::invalid(
             "could not update DID documents: key agreement not supported for did:web",
@@ -209,7 +217,10 @@ async fn hosted(vdr: &Vdr, did: &str) -> Response {
     ([(header::CACHE_CONTROL, "max-age=300")], response).into_response()
 }
 async fn encrypt_jwe(State(vdr): State<Vdr>, JsonBody(mut body): JsonBody) -> Result<String> {
-    let header = body["headers"].take();
+    let header = body
+        .get_mut("headers")
+        .map(Value::take)
+        .ok_or_else(|| Error::invalid("missing headers"))?;
     if !header.is_object() || header.get("kid").is_some() {
         return Err(Error::invalid("missing headers or forbidden kid"));
     }

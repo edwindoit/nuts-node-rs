@@ -25,7 +25,7 @@ EARLY_REJECTION = {
 }
 
 
-def request(node, method, path, op, operation):
+def resource(node, path, op):
     params = {
         "subjectID": "site", "id": "absent", "serviceId": "missing", "serviceID": "missing",
         "page": "0", "credentialType": "NutsOrganizationCredential",
@@ -36,7 +36,11 @@ def request(node, method, path, op, operation):
         params["id"] = "site"
     if op == "getTenantWebDID":
         params["id"] = node.did.rsplit(":", 1)[1]
-    path = path.format(**params)
+    return path.format(**params)
+
+
+def request(node, method, path, op, operation):
+    path=resource(node,path,op)
     internal = path.startswith(("/internal/", "/metrics", "/health"))
     call = node.internal if internal else node.public
     body, headers = None, {}
@@ -93,8 +97,41 @@ def compare(go, rust, storage):
           f"minimal responses, {len(EARLY_REJECTION)} expected earlier rejections, internal port isolation")
 
 
+def malformed(specs):
+    from discovery import S,service
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    node=Node("rust")
+    samples=(b"[]",b"123",b"false",b'"string"',b"null",b'{"item":1,"it\\u0065m":2}',
+             b'{"a":',b'{"a":1}{}',b'{"a":"\\udc00"}',b'{"a":'+b'['*65+b'0'+b']'*65+b'}')
+    attempts=0
+    with TemporaryDirectory() as work:
+        with node.run("--discovery.server.ids="+S,"--discovery.client.refreshinterval=0s",prepare=service(node),
+                      workdir=work):
+            provision(node)
+            for methods in specs.values():
+                for method,template,op,operation,state in methods:
+                    if state.startswith("Excluded") or "application/json" not in operation.get("requestBody",{}).get("content",{}):
+                        continue
+                    path=resource(node,template,op).replace("/discovery/missing","/discovery/"+S).replace("/discovery/v1/missing","/discovery/v1/"+S)
+                    call=node.internal if path.startswith("/internal/") else node.public
+                    for i,body in enumerate(samples):
+                        code,_,data=call(path,method,body,{"Content-Type":"application/json"},status=None,raw=True)
+                        if op=="validateDPoPProof" and code==200:
+                            assert json.loads(data)["valid"] is False
+                        else:
+                            assert 400<=code<500,(op,i,code,data[:100])
+                        attempts+=1
+            assert node.internal("/internal/vdr/v2/subject")=={"site":[node.did]}
+            assert len(node.resolve(node.did)["document"]["verificationMethod"])==1
+            assert node.internal("/health")["status"]=="UP"
+        assert "panicked" not in (Path(work)/"process.log").read_text()
+    print("PASS ",attempts,"malformed JSON request checks with no state change or panic")
+
+
 def main():
     specs = inventory()
+    malformed(specs)
     with Node("go").run(prepare=policy) as oracle:
         go = probe(oracle, specs)
     with Node("rust").run(prepare=policy) as node:

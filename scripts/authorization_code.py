@@ -66,7 +66,7 @@ def run(kind):
                     assert c["iss"]==holder and c["aud"] in ([base],base) and c["nonce"]==nonce
                     assert abs(c["iat"]-time.time())<=5
                     invocations.append("credential")
-                    self.reply({"credential":response})
+                    self.reply([] if response is None else {"credential":response})
                 else:
                     self.send_error(404)
         with ThreadingHTTPServer(("127.0.0.1",0),Remote) as srv:
@@ -79,7 +79,10 @@ def run(kind):
                 wallet.internal(path,"POST",request|{"wallet_did":did},status=400)
                 valid=issue(issuer,did,holder,"jwt_vc",False)
                 wrong=issue(issuer,did,did,"jwt_vc",False)
-                for response in (wrong,modify(valid,"vc"),valid):
+                variants=[wrong,modify(valid,"vc"),valid]
+                if kind=="rust":
+                    variants.insert(0,None)
+                for response in variants:
                     invocations.clear()
                     code,access,nonce=(secrets.token_urlsafe(32) for _ in range(3))
                     start=wallet.internal(path,"POST",request)

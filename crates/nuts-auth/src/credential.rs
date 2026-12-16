@@ -70,7 +70,10 @@ impl Auth {
             .json(&json!({"proof":{"proof_type":"jwt","jwt":proof}}));
         let reply = self.0.http.send(request).await?.success()?;
         let mut body = strict_json(&reply.body)?;
-        let mut raw = body["credential"].take();
+        let mut raw = body
+            .get_mut("credential")
+            .map(Value::take)
+            .ok_or_else(dependency)?;
         if let Some(text) = raw.as_str().filter(|s| s.trim_start().starts_with('{')) {
             raw = strict_json(text.as_bytes())?
         }

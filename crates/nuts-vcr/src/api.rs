@@ -67,6 +67,16 @@ async fn resolve(State(v): State<Vcr>, Path(id): Path<String>) -> Result<Json<Va
 }
 async fn search(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
+    if !request.is_object()
+        || request
+            .get("searchOptions")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+        || request["searchOptions"]
+            .get("allowUntrustedIssuer")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(Error::invalid("invalid search options").at("SearchVCs"));
+    }
     let records = v
         .search_registry(
             &request["query"],
@@ -134,6 +144,12 @@ async fn verify_vc(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
 async fn verify_vp(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
     let request = strict_json(&body)?;
     let raw = evidence(&request, "verifiablePresentation")?;
+    if request
+        .get("verifyCredentials")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(Error::invalid("invalid verifyCredentials option").at("VerifyVP"));
+    }
     let at = time_field(&request, "validAt")?.unwrap_or_else(now);
     // In v6.2.23 signer extraction precedes the verification result.
     let raw = raw.ok_or_else(|| {
