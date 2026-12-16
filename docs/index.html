@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nuts v6.2.23 Node in Rust — 3-Way Performance &amp; Build Summary</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --card: #121722;
+    --card-2: #171d2b;
+    --border: #232c3f;
+    --fg: #edf2f7;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --green-bg: rgba(52, 211, 153, 0.14);
+    --amber: #f59e0b;
+    --purple: #a78bfa;
+    --blue: #3b82f6;
+    --radius: 12px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --card-2: #f1f5f9;
+      --border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --green: #059669;
+      --green-bg: rgba(5, 150, 105, 0.12);
+      --amber: #d97706;
+      --purple: #7c3aed;
+      --blue: #2563eb;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .page { max-width: 960px; margin: 0 auto; padding: 36px 20px 64px; display: flex; flex-direction: column; gap: 22px; }
+
+  header { display: flex; flex-direction: column; gap: 10px; }
+  .eyebrow { font-family: var(--mono); font-size: 12px; color: var(--green); letter-spacing: 0.06em; text-transform: uppercase; }
+  h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); letter-spacing: -0.02em; line-height: 1.15; }
+  .lead { margin: 0; color: var(--muted); font-size: 15px; max-width: 78ch; }
+  .links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--fg); font-size: 12.5px; font-weight: 500; }
+  .pill:hover { border-color: var(--accent); text-decoration: none; }
+  .pill-primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .pill-primary:hover { opacity: 0.92; }
+
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+  .kpi-sub { font-size: 12px; color: var(--green); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 20px; }
+  .panel-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+  h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .dot-go { background: var(--purple); }
+  .dot-r1 { background: var(--amber); }
+  .dot-r2 { background: var(--blue); }
+
+  .rows { display: flex; flex-direction: column; gap: 14px; }
+  .row-head { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 13px; margin-bottom: 5px; }
+  .row-name { font-weight: 600; }
+  .row-meta { font-family: var(--mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .row-meta strong { color: var(--fg); }
+  .badge { display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; background: var(--green-bg); color: var(--green); margin-left: 6px; }
+  .badge-sub { background: var(--card-2); color: var(--muted); font-weight: 500; }
+  .bars { display: flex; flex-direction: column; gap: 4px; }
+  .bar-track { height: 10px; background: var(--card-2); border-radius: 5px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 5px; }
+  .bar-go { background: var(--purple); opacity: 0.82; }
+  .bar-r1 { background: var(--amber); opacity: 0.88; }
+  .bar-r2 { background: var(--blue); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 740px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 8px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+  .ablation td:nth-child(1), .ablation td:nth-child(2) { white-space: normal; text-align: left; }
+  .ablation th:nth-child(2) { text-align: left; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  .num-strong { font-weight: 700; color: var(--fg); }
+  .num-muted { color: var(--muted); }
+  .pos { color: var(--green); font-weight: 600; }
+
+  .summary-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  @media (max-width: 700px) { .summary-grid { grid-template-columns: 1fr; } }
+  .summary-block h3 { margin: 0 0 8px; font-size: 13.5px; font-weight: 600; }
+  .summary-block ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+  .summary-block li strong { color: var(--fg); }
+  code { font-family: var(--mono); font-size: 0.92em; background: var(--card-2); padding: 1px 5px; border-radius: 4px; color: var(--fg); }
+
+  footer { font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 16px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div class="eyebrow">Nuts v6.2.23 · Clean-Room Rust Implementation · R1 &amp; R2 Turbo</div>
+    <h1>Nuts v6 Node in Rust — 3-Way Benchmarks &amp; Summary</h1>
+    <p class="lead">
+      A ten-crate, memory-safe (<code>#![forbid(unsafe_code)]</code>) Rust rewrite of the web-native <strong>Nuts v6.2.23</strong> healthcare identity &amp; authorization node, differentially verified against the unmodified Go v6.2.23 reference binary across SQLite and PostgreSQL, then tuned in Release 2 with fat LTO, <code>mimalloc</code>, SIMD JSON serialization, PGO, and targeted hot-path improvements.
+    </p>
+    <div class="links">
+      <a class="pill pill-primary" href="https://github.com/edwindoit/nuts-node-rs">GitHub: edwindoit/nuts-node-rs</a>
+      <a class="pill" href="https://github.com/edwindoit/nuts-node-rs/tree/v6.2.23-r1">v6.2.23-r1</a>
+      <a class="pill" href="https://github.com/edwindoit/nuts-node-rs/tree/v6.2.23-r2">v6.2.23-r2</a>
+      <a class="pill" href="https://github.com/edwindoit/nuts-node-rs/blob/main/BENCHMARKS.md">BENCHMARKS.md</a>
+      <a class="pill" href="https://github.com/edwindoit/nuts-node-rs/blob/main/SPEC_MATRIX.md">SPEC_MATRIX.md</a>
+      <a class="pill" href="https://github.com/edwindoit/nuts-node-rs/blob/main/TEST_RESULTS.md">TEST_RESULTS.md</a>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">Geomean vs Go</div>
+      <div class="kpi-val">6.00×</div>
+      <div class="kpi-sub">1.61× faster than Rust R1</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Peak Speedup</div>
+      <div class="kpi-val">16.76×</div>
+      <div class="kpi-sub">JSON-LD VC · 13.81× JWT VC</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Cold Startup</div>
+      <div class="kpi-val">15.9 ms</div>
+      <div class="kpi-sub">10.6× faster (Go: 169.2 ms)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Binary · Reads RSS</div>
+      <div class="kpi-val">14.9 / 44.3</div>
+      <div class="kpi-sub">MiB (-76% binary · -61% RSS)</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>3-Way HTTP Throughput — Go v6.2.23 vs Rust R1 vs Rust R2 Turbo (req/s, higher is better)</h2>
+      <div class="legend">
+        <span><span class="dot dot-go"></span>Go v6.2.23</span>
+        <span><span class="dot dot-r1"></span>Rust R1 (thin LTO)</span>
+        <span><span class="dot dot-r2"></span>Rust R2 Turbo (fat LTO + mimalloc + SIMD + PGO)</span>
+      </div>
+    </div>
+    <div class="rows" id="tput"></div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Latency — Median p50 &amp; p99 (µs, lower is better)</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Workload</th><th>Go p99</th><th>R1 p99</th><th>R2 p99</th><th>R2 p50</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Verify JSON-LD VC</td><td class="num-muted">7,274</td><td class="num-muted">2,846</td><td class="num-strong pos">646</td><td>237</td></tr>
+            <tr><td>Local did:web</td><td class="num-muted">4,098</td><td class="num-muted">480</td><td class="num-strong pos">387</td><td>180</td></tr>
+            <tr><td>Verify JWT VC</td><td class="num-muted">6,762</td><td class="num-muted">993</td><td class="num-strong pos">700</td><td>240</td></tr>
+            <tr><td>Active token</td><td class="num-muted">2,349</td><td class="num-muted">312</td><td class="num-strong pos">304</td><td>125</td></tr>
+            <tr><td>New service token</td><td class="num-muted">17,332</td><td class="num-muted">12,734</td><td class="num-strong pos">12,334</td><td>3,356</td></tr>
+            <tr><td>Status</td><td class="num-muted">303</td><td class="num-muted">239</td><td class="num-strong pos">228</td><td>111</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Startup, Memory &amp; Binary Size</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Metric</th><th>Go v6.2.23</th><th>Rust R1</th><th>Rust R2</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Cold startup (ms)</td><td class="num-muted">169.2</td><td class="num-muted">18.5</td><td class="num-strong pos">15.9</td></tr>
+            <tr><td>Ready RSS (MiB)</td><td class="num-muted">53.3</td><td class="num-muted">22.7</td><td class="num-strong pos">21.0</td></tr>
+            <tr><td>Read-load RSS (MiB)</td><td class="num-muted">113.0</td><td class="num-muted">52.4</td><td class="num-strong pos">44.3</td></tr>
+            <tr><td>Loaded RSS (MiB)*</td><td class="num-muted">134.5</td><td class="num-muted">94.6</td><td class="num-strong">94.2</td></tr>
+            <tr><td>Binary size (MiB)</td><td class="num-muted">61.7</td><td class="num-muted">36.5</td><td class="num-strong pos">14.9</td></tr>
+            <tr><td>PEX match (ns)</td><td class="num-muted">33,275</td><td class="num-muted">235</td><td class="num-strong pos">190</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Release 2 Ablation — What Actually Moved the Needle</h2>
+      <span class="row-meta">Geometric mean across 6 workloads · each row compares two builds in the same rotating run</span>
+    </div>
+    <div class="table-wrap">
+      <table class="ablation">
+        <thead>
+          <tr><th>Optimization Lever</th><th>Standout Workload Effect</th><th>Mean req/s</th><th>Mean p99</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>JSON-LD normalization digest reuse (embedded contexts)</td><td class="num-muted">JSON-LD +192.5% (distinct first-use also +41% vs R1)</td><td class="pos">+20.2%</td><td class="pos">-16.7%</td></tr>
+          <tr><td>Shared public DID &amp; verifier router state</td><td class="num-muted">JWT VC +28.6% · JSON-LD +26.7% · DID +13.9%</td><td class="pos">+11.7%</td><td class="pos">-9.7%</td></tr>
+          <tr><td><code>mimalloc</code> global allocator (pre-refactor / post-refactor)</td><td class="num-muted">JSON-LD +65.7% before / +5.1% after; beat system &amp; jemalloc</td><td class="pos">+10.6% / +1.3%</td><td class="pos">-10.5% / -0.2%</td></tr>
+          <tr><td>Fat LTO + <code>codegen-units=1</code> + <code>panic=abort</code> + strip</td><td class="num-muted">JSON-LD +16.8% · Active token +7.0% · 14.9 MiB binary</td><td class="pos">+5.4%</td><td class="pos">-7.9%</td></tr>
+          <tr><td>SQLite WAL group commit (up to 16 queued claims)</td><td class="num-muted">New RFC 021 service token +39.5% (+1.3% single-conn)</td><td class="pos">+5.2%</td><td class="num-muted">+3.9%</td></tr>
+          <tr><td>Profile-Guided Optimization (943k HTTP reqs + Criterion)</td><td class="num-muted">JSON-LD +13.6% · JWT VC +12.1%</td><td class="pos">+5.1%</td><td class="pos">-10.9%</td></tr>
+          <tr><td>SIMD JSON encoding (<code>sonic-rs</code>, compact buffers)</td><td class="num-muted">2.0–2.7× faster Criterion encode; input stays strict <code>serde_json</code></td><td class="num-muted">+3.0% / -0.3%</td><td class="pos">-4.7% / -0.7%</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Short Summary of What Was Done</h2>
+    </div>
+    <div class="summary-grid">
+      <div class="summary-block">
+        <h3>Release 1 — Full v6-Native Rewrite (<code>v6.2.23-r1</code>)</h3>
+        <ul>
+          <li><strong>Ten-crate Rust workspace:</strong> <code>nuts-core</code>, <code>nuts-storage</code>, <code>nuts-crypto</code>, <code>nuts-pki</code>, <code>nuts-vdr</code>, <code>nuts-vcr</code>, <code>nuts-discovery</code>, <code>nuts-auth</code>, <code>nuts-http</code>, <code>nuts-node</code>.</li>
+          <li><strong>API &amp; protocol parity:</strong> 69 in-scope v6 OpenAPI operations implemented (36 legacy v5 gRPC/DAG/<code>did:nuts</code>/<code>didman</code>/<code>auth/v1</code> routes explicitly return 404). Covers <code>did:web</code>/<code>jwk</code>/<code>key</code>/<code>x509</code>, JWT-VC &amp; JSON-LD VC, StatusList2021, DIF PEX, OpenID4VCI, Discovery server &amp; client, RFC 021 S2S &amp; browser OpenID4VP, DPoP, introspection, policy, mTLS, CRLs &amp; signed denylists.</li>
+          <li><strong>Safety defaults:</strong> <code>#![forbid(unsafe_code)]</code> enforced on every workspace target, pure <code>rustls</code> (zero OpenSSL), <code>zeroize</code> key handling, encrypted SQL session/token records, SSRF-guarded outbound HTTP, strict JSON duplicate/depth bounds.</li>
+        </ul>
+      </div>
+      <div class="summary-block">
+        <h3>Release 2 — Turbo &amp; Verification (<code>v6.2.23-r2</code>)</h3>
+        <ul>
+          <li><strong>Measured tuning:</strong> Preserved R1 baseline, isolated every lever in rotating A/B runs, caught &amp; fixed a 196 → 95 MiB SIMD encoder buffer-capacity leak, and shipped reproducible <code>scripts/build-turbo.sh</code> + <code>scripts/build-pgo.sh</code> (portable <code>cargo build --release</code> stays intact).</li>
+          <li><strong>Verified end-to-end:</strong> Exact PGO turbo binary passed <code>cargo fmt</code>, <code>clippy -D warnings</code>, <strong>73 Rust tests</strong>, and <strong>171 process &amp; bidirectional Go↔Rust interoperability checks</strong> on SQLite &amp; PostgreSQL (including 140 Go PEX cases, 54 JWE combos, 240 malformed-HTTP inputs, and multi-restart encrypted browser sessions).</li>
+          <li><strong>Honest limits:</strong> 18,622,904 verified HTTP responses ran on loopback (Apple M1 Pro, 12 connections, SQLite; *Rust persists encrypted tokens to SQLite while Go keeps sessions in memory). Original Docker Compose wrappers were skipped (no Docker on host; assertions ran natively). Existing Go databases need separate migration work, and production use still needs an independent security audit.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Measured on Apple M1 Pro (10 CPUs, 32 GiB, macOS arm64) · Go 1.26.12 vs Rust 1.100.1 · 18,622,904 verified HTTP responses (0 errors)</span>
+    <span><a href="https://github.com/edwindoit/nuts-node-rs">github.com/edwindoit/nuts-node-rs</a></span>
+  </footer>
+</main>
+<script>
+const tput = [
+  { name: "Status (public)", go: 79693, r1: 99732, r2: 103140, vsGo: "1.29×", vsR1: "1.03×" },
+  { name: "Active token introspection", go: 16641, r1: 84858, r2: 88812, vsGo: "5.34×", vsR1: "1.05×" },
+  { name: "Local did:web", go: 6837, r1: 53602, r2: 63554, vsGo: "9.30×", vsR1: "1.19×" },
+  { name: "Verify JSON-LD VC (repeat)", go: 2734, r1: 7725, r2: 45822, vsGo: "16.76×", vsR1: "5.93×" },
+  { name: "Verify JWT VC", go: 3261, r1: 32693, r2: 45035, vsGo: "13.81×", vsR1: "1.38×" },
+  { name: "New service token (RFC 021)", go: 922, r1: 1770, r2: 2900, vsGo: "3.14×", vsR1: "1.64×" },
+];
+const maxT = 103140;
+document.getElementById("tput").innerHTML = tput.map(r => {
+  const gw = Math.max(1.0, (r.go / maxT) * 100).toFixed(2);
+  const w1 = Math.max(1.0, (r.r1 / maxT) * 100).toFixed(2);
+  const w2 = Math.max(1.0, (r.r2 / maxT) * 100).toFixed(2);
+  return `<div>
+    <div class="row-head">
+      <span class="row-name">${r.name}</span>
+      <span class="row-meta">${r.go.toLocaleString()} → ${r.r1.toLocaleString()} → <strong>${r.r2.toLocaleString()}</strong>/s<span class="badge">${r.vsGo} Go</span><span class="badge badge-sub">${r.vsR1} R1</span></span>
+    </div>
+    <div class="bars">
+      <div class="bar-track"><div class="bar-fill bar-go" style="width:${gw}%"></div></div>
+      <div class="bar-track"><div class="bar-fill bar-r1" style="width:${w1}%"></div></div>
+      <div class="bar-track"><div class="bar-fill bar-r2" style="width:${w2}%"></div></div>
+    </div>
+  </div>`;
+}).join("");
+</script>
+</body>
+</html>
