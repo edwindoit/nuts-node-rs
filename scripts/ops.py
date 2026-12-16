@@ -11,7 +11,14 @@ def check(node):
         assert get("/status/diagnostics")["status"]["software_version"]=="v6.2.23"
     for path in ["/metrics","/health","/internal/crypto/v1/sign_jwt"]:
         node.public(path,status=404)
-    assert "http_" in node.internal("/metrics")
+    text=node.internal("/metrics")
+    assert "http_" in text
+    for name in ["process_start_time_seconds","process_cpu_seconds_total","process_open_fds","process_max_fds",
+                 "promhttp_metric_handler_requests_in_flight","promhttp_metric_handler_requests_total"]:
+        assert "# TYPE "+name+" " in text,name
+    assert 'promhttp_metric_handler_requests_total{code="200"} 1' in node.internal("/metrics")
+    if node.kind=="rust":
+        assert "nuts_sql_connections " in text and "http_requests_total " in text
 
 class Collector(BaseHTTPRequestHandler):
     messages = []

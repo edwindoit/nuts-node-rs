@@ -35,6 +35,7 @@ chrono = { version = "0.4", features = ["serde"] }
 humantime = "2"
 hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "service"] }
 tokio-io-timeout = "1.2"
+rustix = { version = "1.1", features = ["process", "time"] }
 ipnet = "2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "json", "http2", "stream"] }
 serde = { version = "1", features = ["derive"] }

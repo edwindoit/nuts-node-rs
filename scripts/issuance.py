@@ -1,12 +1,16 @@
 """Exercise the tagged public Go issuer method and Rust equivalent over TLS."""
 import base64
+from contextlib import ExitStack
+import os
+import re
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 import json
 import subprocess
 import tempfile
 import time
 from urllib.parse import quote, urlencode
-from harness import Node,tls_nodes,RUST
+from harness import Node,tls_nodes,RUST,REF
 from vcr import B, issue, verify
 
 GRANT="urn:ietf:params:oauth:grant-type:pre-authorized_code"
@@ -27,6 +31,7 @@ def provision(n):
 def rust_offer(mode,node,workdir,cid):
     cmd=[str(RUST.parent/"examples"/"offer"),mode,cid,"--strictmode=false","--url="+node.identity,
          "--tls.truststorefile="+str(node.ca)]
+    cmd.extend(getattr(node,"storage_args",[]))
     if getattr(node,"mutual",False):
         cmd.extend(identity_flags(node))
     return subprocess.check_output(cmd,cwd=workdir,text=True,timeout=30)
@@ -85,6 +90,49 @@ def deliver(sender,receiver,directory,organization=False):
     verify(receiver,"vc",vc)
     assert (vc in receiver.internal(B+"/holder/site/vc"))==organization
     print("PASS ",sender.kind,"->",receiver.kind,"OpenID4VCI offer, proof and",'wallet' if organization else 'registry')
+    return vc
+
+def check_counts(suite,a,b):
+    # Keep the original diagnostic polling and expected values. Supply the
+    # actual CLI address instead of running it inside a Compose container.
+    root=REF/"e2e-tests"
+    util=(root/"util.sh").read_text()
+    helper=re.search(r"(?ms)^function waitForDiagnostic \{.*?^\}",util).group()
+    assertions=re.findall(r"(?m)^waitForDiagnostic .*$",(root/"openid4vci"/suite/"run-test.sh").read_text())
+    assert len(assertions)==(2 if suite=="issuer-initiated" else 4)
+    command='if [[ "$SERVICE_NAME" == nodeA-backend ]]; then addr='+a.api+'; elif [[ "$SERVICE_NAME" == nodeB-backend ]]; then addr='+b.api+'; else exit 2; fi; '
+    command+=shlex.quote(str(RUST))+' status --address "$addr"'
+    script=helper.replace("docker compose exec $SERVICE_NAME nuts status",command)
+    assert "docker compose" not in script
+    with tempfile.TemporaryDirectory() as home:
+        subprocess.run(["bash","-e"],cwd=home,env={"HOME":home,"PATH":os.environ["PATH"]},
+                       input=script+"\n"+"\n".join(assertions)+"\n",text=True,check=True,
+                       stdout=subprocess.PIPE,timeout=45)
+
+def counters(postgres):
+    from postgres import database
+    a,b=Node("rust"),Node("rust")
+    with ExitStack() as stack:
+        stack.enter_context(tls_nodes(a,b))
+        for node in [a,b]:
+            node.workspace=stack.enter_context(tempfile.TemporaryDirectory())
+            node.storage_args=["--crypto.storage=sql"]
+            if postgres:
+                node.storage_args.append("--storage.sql.connection="+stack.enter_context(database()))
+            stack.enter_context(node.run(*node.storage_args,workdir=node.workspace))
+            provision(node)
+        first=deliver(a,b,a.workspace)
+        check_counts("issuer-initiated",a,b)
+        second=deliver(b,a,b.workspace)
+        check_counts("network-issuance",a,b)
+        for node in [a,b]:
+            for vc in [first,second]:
+                assert node.internal(B+"/vc/"+quote(vc["id"],safe=""))==vc
+            data=node.internal("/status/diagnostics")["vcr"]
+            assert data["credential_count"]==2
+            assert data["issuer"]["issued_credentials_count"]==1
+            assert data["wallet_credential_count"]["credential_count"]==0
+    print("PASS  pinned OpenID4VCI diagnostic assertions with two web issuers", "PostgreSQL" if postgres else "SQLite")
 
 def identity_flags(node):
     return ["--tls.certfile="+str(node.ca)+".client","--tls.certkeyfile="+str(node.ca)+".key"]
@@ -136,6 +184,9 @@ def mutual():
     print("PASS  required mTLS on issuance and anonymous HTTPS for DID resolution")
 
 def main():
+    counters(False)
+    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        counters(True)
     for kind in ("go","rust"):
         fallback(kind)
         references(kind)

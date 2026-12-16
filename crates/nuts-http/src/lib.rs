@@ -161,7 +161,7 @@ async fn observe(State(m): State<Arc<Monitor>>, req: Request, next: Next) -> Res
     let status = response.status();
     span.record("http.response.status_code", status.as_u16());
     let elapsed = start.elapsed();
-    m.record(status, elapsed);
+    m.record(status, elapsed, path == "/metrics");
     if !monitor && (m.logging() || path.starts_with("/internal")) {
         // Never log path captures, query strings, credentials or body bytes.
         tracing::info!(target:"audit",event="HTTPRequest",method=%method,route=path,source=?source,status=status.as_u16(),elapsed_us=elapsed.as_micros() as u64);

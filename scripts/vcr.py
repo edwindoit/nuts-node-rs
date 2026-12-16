@@ -65,6 +65,9 @@ def exchange(a,b,issuer,holder,name,fmt):
     load(b,name,vc)
     path=B+"/holder/"+name+"/vc"
     assert b.internal(path)==[vc]
+    # Private wallet copies and issuer copies are separate from the registry.
+    assert b.internal("/status/diagnostics")["vcr"]["credential_count"]==0
+    assert a.internal("/status/diagnostics")["vcr"]["credential_count"]==0
     assert b.internal(path+"/search")=={"verifiableCredentials":[{"verifiableCredential":vc}]}
     for vp_format in (["jwt_vp"] if jwt else ["ldp_vp","jwt_vp"]):
         vp=b.internal(B+"/holder/vp","POST",{"verifiableCredentials":[vc],"challenge":"nonce","domain":"example.org","format":vp_format})
