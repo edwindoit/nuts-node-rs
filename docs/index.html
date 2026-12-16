@@ -231,6 +231,33 @@
 
   <section class="panel">
     <div class="panel-head">
+      <h2>Hosting &amp; Operational Footprint</h2>
+      <span class="row-meta">What it takes to run · grounded in README.md &amp; native verification</span>
+    </div>
+    <div class="summary-grid">
+      <div class="summary-block">
+        <h3>Runtime &amp; Resource Footprint</h3>
+        <ul>
+          <li><strong>Single native binary:</strong> <strong>14.9 MiB</strong> (turbo) / 36.5 MiB (portable) vs 61.7 MiB Go. No Go, Node.js, JVM, Docker, or OpenSSL dependency (pure <code>rustls</code>).</li>
+          <li><strong>Memory in use (RSS):</strong> <strong>21.0 MiB</strong> idle/ready → <strong>44.3 MiB</strong> under 12-connection read load → <strong>94.2 MiB</strong> under heavy fresh token issuance (while issuing &amp; caching ~3× more tokens than Go's 134.5 MiB in the same window).</li>
+          <li><strong>Fast cold starts:</strong> <strong>15.9 ms</strong> to first <code>/status</code> 200 (vs 169.2 ms Go) — practical for tiny containers, low-RAM VMs, or fast rolling restarts.</li>
+          <li><strong>Build portability:</strong> Standard <code>cargo build --release</code> produces a portable binary for CI/containers; <code>scripts/build-turbo.sh</code> &amp; <code>build-pgo.sh</code> opt into host-tuned PGO.</li>
+        </ul>
+      </div>
+      <div class="summary-block">
+        <h3>Deployment &amp; Infrastructure Requirements</h3>
+        <ul>
+          <li><strong>Listeners &amp; TLS:</strong> Same split as Go v6 — terminate public TLS at a reverse proxy forwarding <code>http.public</code> (including <code>/.well-known/*</code>); keep <code>http.internal</code> private behind <code>token_v2</code> (SSH/JWK keys).</li>
+          <li><strong>Database &amp; keys:</strong> SQLite (dev / single-node) or PostgreSQL (prod / multi-replica; verified with <code>sslmode=verify-full</code> &amp; mTLS). Supports <code>fs</code> and encrypted <code>sql</code> key storage (back up DB + <code>crypto/sql.wrapping-key</code> together).</li>
+          <li><strong>Config &amp; ops:</strong> Compatible YAML / <code>NUTS_*</code> env / CLI flags, local JSON policy &amp; discovery directories, Prometheus <code>/metrics</code>, <code>/health</code>, OTLP HTTP tracing, JSON audit logs.</li>
+          <li><strong>Not wired / caveats:</strong> Needs a fresh database (no Go DB migration), no legacy v5 gRPC/DAG/<code>did:nuts</code>, no Vault KMS or Redis/Memcached sessions yet, and no independent security audit yet.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
       <h2>Short Summary of What Was Done</h2>
     </div>
     <div class="summary-grid">
