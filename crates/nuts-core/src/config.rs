@@ -73,7 +73,10 @@ const CLIENT: &[(&str, &str)] = &[
     ("timeout", "10s"),
     ("verbosity", "info"),
     ("expiration", ""),
-    ("publish", "true"),
+    ("v2", "true"),
+    ("metadata", "false"),
+    ("document", "false"),
+    ("publish", "false"),
     ("visibility", "private"),
 ];
 
@@ -101,6 +104,15 @@ impl fmt::Display for Config {
         for (k, v) in &self.options {
             let display = match k.as_str() {
                 "storage.sql.connection" | "token" | "token-file" => "(redacted)",
+                "url" | "policy.url" | "pki.denylist.url" | "tracing.endpoint"
+                    if v.contains(['?', '#'])
+                        || (v.contains('@')
+                            && Url::parse(v).ok().is_none_or(|url| {
+                                !url.username().is_empty() || url.password().is_some()
+                            })) =>
+                {
+                    "(redacted)"
+                }
                 _ if k.contains("password") || k.contains("secret") => "(redacted)",
                 _ => v.as_str(),
             };
@@ -169,7 +181,23 @@ impl Config {
     }
     pub fn help() -> String {
         let mut out = String::from(
-            "nuts-node [server | config | status | vdr resolve | vcr] [flags]\n\nServer options (YAML, NUTS_* or --key=value)\n",
+            "nuts-node COMMAND [flags]\n\n\
+            server                            Start the public and internal listeners\n\
+            config                            Print the redacted configuration\n\
+            status                            Print node diagnostics\n\
+            vdr create-did [subject] --v2     Create a web subject and print its documents\n\
+            vdr resolve DID                   Print the document and metadata\n\
+            vcr issue CONTEXT TYPE DID JSON   Issue a web credential\n\
+            vcr trust TYPE DID                Trust an issuer\n\
+            vcr untrust TYPE DID              Remove trust in an issuer\n\
+            vcr list-trusted TYPE             List trusted issuers\n\
+            vcr list-untrusted TYPE           List untrusted issuers\n\
+            version                           Print implementation and reference version\n\n\
+            Client options include --address, --timeout, --token, --token-file and --verbosity.\n\
+            Use --metadata or --document to restrict resolution output.\n\
+            Use --expiration (-e) with an RFC3339 timestamp when issuing a credential.\n\
+            This node manages web subjects. Publication to the legacy network is disabled.\n\n\
+            Server options (YAML, NUTS_* or --key=value)\n",
         );
         for (k, _) in DEFAULTS {
             out.push_str(&format!("  --{k}\n"))
@@ -189,6 +217,9 @@ impl Config {
             Some(n @ ("status" | "vcr" | "vdr")) => Command::Client(vec![n.into()]),
             _ => return Err(Error::invalid("unknown command")),
         };
+        if cmd == Command::Help {
+            return Ok((cmd, Self::default()));
+        }
         let client = matches!(cmd, Command::Client(_));
         let mut config = if client {
             Self::from_defaults(CLIENT)
@@ -206,17 +237,17 @@ impl Config {
                 parts.push(arg);
                 continue;
             }
-            let raw = match arg.as_str() {
+            let (option, value) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
+            let k = match option {
                 "-e" => "expiration",
                 "-v" => "visibility",
                 "-p" => "publish",
-                _ => arg
+                _ => option
                     .strip_prefix("--")
                     .ok_or_else(|| Error::invalid("expected --option"))?,
             };
-            let (k, value) = raw
-                .split_once('=')
-                .map_or((raw, None), |(k, v)| (k, Some(v.to_owned())));
             if !config.options.contains_key(k) {
                 return Err(Error::invalid(format!("unsupported option: {k}")));
             }
@@ -270,6 +301,13 @@ impl Config {
         }
         if cmd == Command::Server {
             config.validate()?
+        } else if client {
+            config.duration("timeout")?;
+            for key in ["v2", "metadata", "document", "publish"] {
+                if !matches!(config.get(key), "true" | "false") {
+                    return Err(Error::invalid(format!("invalid boolean: {key}")));
+                }
+            }
         }
         Ok((cmd, config))
     }

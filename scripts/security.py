@@ -6,7 +6,8 @@ import secrets
 import subprocess
 import tempfile
 
-from harness import Node, TOOLS
+from harness import Node, TOOLS, RUST
+from cli import cli
 
 ROUTE = "/internal/vdr/v2/subject"
 FLAGS = ["--http.internal.auth.type=token_v2",
@@ -33,6 +34,14 @@ def check(kind, credentials):
             for token in tokens:
                 node.internal(ROUTE,headers={"Authorization":"Bearer "+token})
             jwt = tokens[0]
+            client_file=path/"client-token"
+            client_file.write_text(jwt+"\n")
+            env={"NUTS_ADDRESS":node.api,"NUTS_TOKEN_FILE":str(client_file)}
+            assert json.loads(cli(RUST,"vdr","create-did","--v2","cli-from-file",env=env))[0]["id"]
+            client_file.unlink()
+            cli(RUST,"vdr","create-did","cli-missing-file",env=env,ok=False)
+            env["NUTS_TOKEN"]=jwt
+            assert json.loads(cli(RUST,"vdr","create-did","cli-env",env=env))[0]["id"]
             h,p,s = jwt.split(".")
             forged = ".".join([h,p,("x" if s[0]!="x" else "y")+s[1:]])
             for token in [*credentials["Invalid"],forged,"not-a-jwt","x"*4097]:

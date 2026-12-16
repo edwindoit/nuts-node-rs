@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Regenerate the inventory from the pinned checkout and binary (requires PyYAML)."""
 from argparse import ArgumentParser
+import os
 import re
 import subprocess
+import tempfile
 from harness import GO, ROOT
 from inventory import COVERAGE, inventory
 
@@ -22,8 +24,12 @@ for group, methods in groups.items():
     parts.append("")
 help_text = subprocess.check_output([GO, "server", "--help"],text=True)
 flags = set(re.findall(r"^.*?--([a-z][a-z0-9._-]+)\s",help_text,re.M))
-extra = {"auth.http.timeout","pki.denylist.url","pki.denylist.trustedsigner","crypto.external.address",
-         "crypto.external.timeout","discovery.client.refresh_interval"}
+with tempfile.TemporaryDirectory() as work:
+    config = subprocess.check_output([GO, "config"], cwd=work, text=True,
+                                     env={"HOME":work,"PATH":os.environ["PATH"]})
+keys = set(re.findall(r"^([a-z][a-z0-9._-]+) -> ",config,re.M))
+extra = keys - flags
+assert len(keys)==105 and len(flags)==99 and len(extra)==6
 parts.extend(["## Server options", "", f"The table includes {len(flags)} options from `server --help` "
               f"and {len(extra-flags)} additional engine settings. CLI uses dotted names. The environment "
               "prefix is `NUTS_` with uppercase keys and underscores for dots.", "",

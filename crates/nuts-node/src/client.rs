@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use nuts_core::{BODY_LIMIT, Config};
+use nuts_core::{BODY_LIMIT, Config, strict_json};
 use reqwest::{Method, Url};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -53,6 +53,17 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
     let mut body = None;
     let path = match parts.as_slice() {
         ["status"] => vec!["status", "diagnostics"],
+        ["vdr", "create-did"] | ["vdr", "create-did", _] => {
+            if !cfg.flag("v2") {
+                bail!("only --v2 web subject creation is supported")
+            }
+            method = Method::POST;
+            body = Some(match parts.get(2) {
+                Some(name) => json!({"subject":name}),
+                None => json!({}),
+            });
+            vec!["internal", "vdr", "v2", "subject"]
+        }
         ["vdr", "resolve", did] => vec!["internal", "vdr", "v2", "did", did],
         ["vcr", op @ ("trust" | "untrust"), kind, issuer] => {
             method = if *op == "trust" {
@@ -73,7 +84,13 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
         ],
         ["vcr", "issue", context, kind, issuer, subject] => {
             method = Method::POST;
-            let subject: Value = serde_json::from_str(subject)?;
+            if cfg.flag("publish") || cfg.get("visibility") != "private" {
+                bail!("web credentials cannot be published to the legacy network")
+            }
+            let subject = strict_json(subject.as_bytes())?;
+            if !subject.is_object() {
+                bail!("credential subject must be a JSON object")
+            }
             let mut req =
                 json!({"type":one_or_many(kind),"issuer":issuer,"credentialSubject":subject});
             if !context.is_empty() {
@@ -122,8 +139,44 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    if !bytes.is_empty() {
-        println!("{}", std::str::from_utf8(&bytes)?.trim_end())
+    display(&parts, &cfg, &bytes)
+}
+
+fn display(parts: &[&str], cfg: &Config, bytes: &[u8]) -> Result<()> {
+    let print_json = |v: &Value| -> Result<()> {
+        println!("{}", serde_json::to_string_pretty(v)?);
+        Ok(())
+    };
+    match parts {
+        ["vdr", "create-did", ..] => {
+            let out = strict_json(bytes)?;
+            if !out["documents"].is_array() {
+                bail!("invalid subject response")
+            }
+            print_json(&out["documents"])?;
+        }
+        ["vdr", "resolve", _] => {
+            let out = strict_json(bytes)?;
+            let doc = cfg.flag("document");
+            let metadata = cfg.flag("metadata");
+            if doc || !metadata {
+                print_json(&out["document"])?;
+            }
+            if metadata || !doc {
+                print_json(&out["documentMetadata"])?;
+            }
+        }
+        ["vcr", op @ ("trust" | "untrust"), kind, issuer] => {
+            let verb = if *op == "trust" { "now" } else { "no longer" };
+            println!("{issuer} is {verb} trusted as issuer of {kind}");
+        }
+        ["vcr", "list-trusted" | "list-untrusted", _] => {
+            let issuers: Vec<String> = serde_json::from_slice(bytes)?;
+            println!("{}", issuers.join("\n"));
+        }
+        ["vcr", "issue", ..] => print_json(&strict_json(bytes)?)?,
+        _ if !bytes.is_empty() => println!("{}", std::str::from_utf8(bytes)?.trim_end()),
+        _ => {}
     }
     Ok(())
 }
