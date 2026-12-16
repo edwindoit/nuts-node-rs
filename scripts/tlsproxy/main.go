@@ -43,6 +43,17 @@ func main() {
 	}
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	cert := must(x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey))
+	// The pinned OpenID4VCI client uses a separate mutual TLS config.
+	// Only its ephemeral client key is exported to the private test directory.
+	clientKey := must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	client := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"}, NotBefore: ca.NotBefore, NotAfter: ca.NotAfter, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	clientCert := must(x509.CreateCertificate(rand.Reader, client, ca, &clientKey.PublicKey, caKey))
+	if err := os.WriteFile(os.Args[1]+".client", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCert}), 0600); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(os.Args[1]+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: must(x509.MarshalPKCS8PrivateKey(clientKey))}), 0600); err != nil {
+		log.Fatal(err)
+	}
 	var ports []int
 	for _, arg := range os.Args[2:] {
 		p := must(strconv.ParseUint(arg, 10, 16))

@@ -13,6 +13,12 @@ Local subjects use one web DID. The public routes are `/iam/{id}/did.json` and `
 
 The TLS test harness creates a temporary CA and loopback reverse proxy. Go on macOS uses the system trust store. The interop build adds that CA only to the Go test transport with a build overlay. The source checkout, operating system trust and signature checks remain unchanged. Other reference tests use the unmodified Go binary.
 
+Credential proofs use JWT or JsonWebSignature2020 with JSON-LD expansion, URDNA2015 and detached JWS. The six built-in documents come from the tag's `vcr/assets/assets/contexts`. The loader accepts additional mapped documents and explicitly allowed remote URLs. Graph size, ambiguity and nesting are limited. Undefined fields in linked data are rejected. A compact JWT inside a linked-data VP expands to a graph that omits its token bytes in the Go normalizer. These credentials therefore require a JWT presentation. Status list downloads require an authenticated matching issuer and subject, with bounded decompression and at most 60 seconds of cache lifetime. Unavailable status checks fail closed.
+
+Local issuer, wallet and distributed registry views are separate. The registry search covers compact property names, exact, existence and prefix matches. Equivalent keys from a different JSON-LD vocabulary are not rewritten. Presentation Exchange compiles property paths, indexes, wildcards, pattern captures, enum and value types, holder constraints and nested submission groups. It rejects unsupported predicates, selective disclosure and unsafe regex features. Submission maps resolve against one authenticated presentation per wallet owner.
+
+OpenID4VCI uses the DID's `node-http-services-baseurl` service. There is no certificate-derived identifier fallback. Metadata advertises web binding and the actual Nuts context in place of the two historical did:nuts templates. Upstream starts automatic offers only when publishing to the legacy network. The Rust library and the `offer` example start them explicitly without adding an HTTP operation. The Go test driver calls the pinned public OfferCredential method over stdin on its own server. Both use the normal public token, proof and credential handlers. Authorization credentials go to the registry. Organization credentials also go to the wallet.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
@@ -29,7 +35,7 @@ The TLS test harness creates a temporary CA and loopback reverse proxy. Go on ma
 | `GET /.well-known/oauth-authorization-server/oauth2/{subjectID}` | OAuthAuthorizationServerMetadata | Pending |
 | `GET /.well-known/openid-configuration/oauth2/{subjectID}` | OpenIDConfiguration | Pending |
 | `GET /oauth2/{subjectID}/oauth-client` | OAuthClientMetadata | Pending |
-| `GET /statuslist/{did}/{page}` | statusList | Pending |
+| `GET /statuslist/{did}/{page}` | statusList | Signed StatusList2021 |
 
 ### `auth/v1.yaml`
 
@@ -127,34 +133,34 @@ The TLS test harness creates a temporary CA and loopback reverse proxy. Go on ma
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /n2n/identity/{did}/.well-known/openid-credential-wallet` | getOAuth2ClientMetadata | Pending |
-| `GET /n2n/identity/{did}/.well-known/oauth-authorization-server` | getOIDCProviderMetadata | Pending |
-| `GET /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadata | Pending |
-| `HEAD /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadataHeaders | Pending |
-| `POST /n2n/identity/{did}/token` | requestAccessToken | Pending |
-| `POST /n2n/identity/{did}/openid4vci/credential` | requestCredential | Pending |
-| `GET /n2n/identity/{did}/openid4vci/credential_offer` | handleCredentialOffer | Pending |
+| `GET /n2n/identity/{did}/.well-known/openid-credential-wallet` | getOAuth2ClientMetadata | Pre-authorized ldp_vc, web service binding |
+| `GET /n2n/identity/{did}/.well-known/oauth-authorization-server` | getOIDCProviderMetadata | Pre-authorized ldp_vc, web service binding |
+| `GET /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadata | Pre-authorized ldp_vc, web service binding |
+| `HEAD /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadataHeaders | Pre-authorized ldp_vc, web service binding |
+| `POST /n2n/identity/{did}/token` | requestAccessToken | Pre-authorized ldp_vc, web service binding |
+| `POST /n2n/identity/{did}/openid4vci/credential` | requestCredential | Pre-authorized ldp_vc, web service binding |
+| `GET /n2n/identity/{did}/openid4vci/credential_offer` | handleCredentialOffer | Pre-authorized ldp_vc, web service binding |
 
 ### `vcr/vcr_v2.yaml`
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /internal/vcr/v2/vc/{id}` | resolveVC | Pending |
-| `POST /internal/vcr/v2/search` | searchVCs | Pending |
-| `POST /internal/vcr/v2/issuer/vc` | issueVC | Pending |
-| `GET /internal/vcr/v2/issuer/vc/search` | searchIssuedVCs | Pending |
-| `DELETE /internal/vcr/v2/issuer/vc/{id}` | revokeVC | Pending |
-| `POST /internal/vcr/v2/verifier/vc` | verifyVC | Pending |
-| `POST /internal/vcr/v2/verifier/vp` | verifyVP | Pending |
-| `POST /internal/vcr/v2/verifier/trust` | trustIssuer | Pending |
-| `DELETE /internal/vcr/v2/verifier/trust` | untrustIssuer | Pending |
-| `GET /internal/vcr/v2/verifier/{credentialType}/trusted` | listTrusted | Pending |
-| `GET /internal/vcr/v2/verifier/{credentialType}/untrusted` | listUntrusted | Pending |
-| `POST /internal/vcr/v2/holder/vp` | createVP | Pending |
-| `GET /internal/vcr/v2/holder/{subjectID}/vc` | getCredentialsInWallet | Pending |
-| `POST /internal/vcr/v2/holder/{subjectID}/vc` | loadVC | Pending |
-| `DELETE /internal/vcr/v2/holder/{subjectID}/vc/{id}` | removeCredentialFromWallet | Pending |
-| `GET /internal/vcr/v2/holder/{subjectID}/vc/search` | searchCredentialsInWallet | Pending |
+| `GET /internal/vcr/v2/vc/{id}` | resolveVC | Implemented, web credentials |
+| `POST /internal/vcr/v2/search` | searchVCs | Distributed registry, compact contexts |
+| `POST /internal/vcr/v2/issuer/vc` | issueVC | Implemented, web credentials |
+| `GET /internal/vcr/v2/issuer/vc/search` | searchIssuedVCs | Implemented, web credentials |
+| `DELETE /internal/vcr/v2/issuer/vc/{id}` | revokeVC | Implemented, web credentials |
+| `POST /internal/vcr/v2/verifier/vc` | verifyVC | Implemented, web credentials |
+| `POST /internal/vcr/v2/verifier/vp` | verifyVP | Implemented, web credentials |
+| `POST /internal/vcr/v2/verifier/trust` | trustIssuer | Implemented, web credentials |
+| `DELETE /internal/vcr/v2/verifier/trust` | untrustIssuer | Implemented, web credentials |
+| `GET /internal/vcr/v2/verifier/{credentialType}/trusted` | listTrusted | Implemented, web credentials |
+| `GET /internal/vcr/v2/verifier/{credentialType}/untrusted` | listUntrusted | Implemented, web credentials |
+| `POST /internal/vcr/v2/holder/vp` | createVP | Implemented, web credentials |
+| `GET /internal/vcr/v2/holder/{subjectID}/vc` | getCredentialsInWallet | Implemented, web credentials |
+| `POST /internal/vcr/v2/holder/{subjectID}/vc` | loadVC | Implemented, web credentials |
+| `DELETE /internal/vcr/v2/holder/{subjectID}/vc/{id}` | removeCredentialFromWallet | Implemented, web credentials |
+| `GET /internal/vcr/v2/holder/{subjectID}/vc/search` | searchCredentialsInWallet | Implemented, web credentials |
 
 ### `vdr/v1.yaml`
 
@@ -237,8 +243,8 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `http.public.address` | Implemented |
 | `httpclient.timeout` | Implemented |
 | `internalratelimiter` | No DAG writes, upstream limiter inactive for web only |
-| `jsonld.contexts.localmapping` | Pending |
-| `jsonld.contexts.remoteallowlist` | Pending |
+| `jsonld.contexts.localmapping` | Pinned built-ins, local mappings and explicit remote allowlist |
+| `jsonld.contexts.remoteallowlist` | Pinned built-ins, local mappings and explicit remote allowlist |
 | `loggerformat` | Implemented |
 | `network.bootstrapnodes` | Excluded DAG |
 | `network.connectiontimeout` | Excluded DAG |
@@ -292,7 +298,7 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `tracing.insecure` | OTLP HTTP traces |
 | `tracing.servicename` | OTLP HTTP traces |
 | `url` | Implemented |
-| `vcr.openid4vci.definitionsdir` | Pending |
-| `vcr.openid4vci.enabled` | Pending |
-| `vcr.openid4vci.timeout` | Pending |
+| `vcr.openid4vci.definitionsdir` | Implemented |
+| `vcr.openid4vci.enabled` | Implemented |
+| `vcr.openid4vci.timeout` | Implemented |
 | `verbosity` | Implemented |

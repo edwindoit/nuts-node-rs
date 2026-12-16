@@ -38,9 +38,17 @@ async fn serve(config: Arc<Config>) -> Result<()> {
     let pki = Pki::from_config(&config)?;
     let bootstrap = Outbound::new(&config).await?;
     let outbound = Outbound::with_tls(&config, Some(pki.tls(&config).await?)).await?;
-    let vdr = nuts_vdr::Vdr::new(&config, db.clone(), keys.clone(), pki.clone(), outbound)?;
+    let vdr = nuts_vdr::Vdr::new(
+        &config,
+        db.clone(),
+        keys.clone(),
+        pki.clone(),
+        outbound.clone(),
+    )?;
+    let vcr = nuts_vcr::Vcr::new(&config, db.clone(), vdr.clone(), outbound.clone()).await?;
     let routes = Routes::default()
         .merge(vdr.internal(), vdr.public())
+        .merge(vcr.internal(), vcr.public())
         .assemble(config.clone(), db.clone(), keys, pki.clone())
         .await?;
     let stop = CancellationToken::new();

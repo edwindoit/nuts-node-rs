@@ -1,0 +1,409 @@
+use crate::{Vcr, field, has, id, ld, lifetime, number, proof, singleton, strings, time_field};
+use nuts_core::{Error, Result, now, parse_time, timestamp, unb64, values};
+use nuts_crypto::{Compact, strict_json};
+use nuts_vdr::Signer;
+use serde_json::{Value, json};
+
+/// A signed or holder-bound credential. The original wire representation is
+/// retained for disclosure. The data model is used for policy evaluation.
+#[derive(Clone)]
+pub struct Credential {
+    pub raw: Value,
+    pub document: Value,
+    pub id: String,
+    pub issuer: String,
+    pub subject: String,
+    pub kind: String,
+    pub proof_type: String,
+    pub issued: i64,
+    pub expires: Option<i64>,
+}
+impl Credential {
+    pub fn format(&self) -> &'static str {
+        if self.raw.is_string() {
+            "jwt_vc"
+        } else {
+            "ldp_vc"
+        }
+    }
+    pub fn valid_at(&self, at: i64) -> bool {
+        lifetime(self.issued, self.expires, at).is_ok()
+    }
+    pub fn subject_data(&self) -> &Value {
+        &self.document["credentialSubject"]
+    }
+    /// Reconstruct an already verified database record. All fresh inputs
+    /// go through verify_credential before reaching a wallet or policy.
+    pub(crate) fn stored(raw: &str) -> Result<Self> {
+        let raw = crate::parse_raw(raw)?;
+        let document = decode_document(&raw)?;
+        Self::from_document(raw, document)
+    }
+    fn from_document(raw: Value, document: Value) -> Result<Self> {
+        let id = field(&document, "id")?.to_owned();
+        let issuer = field(&document, "issuer")?.to_owned();
+        let cs = &document["credentialSubject"];
+        let subject = field(cs, "id")?.to_owned();
+        if id.len() > 415
+            || issuer.len() > 370
+            || subject.len() > 500
+            || !issuer.starts_with("did:")
+            || !has(&document, "@context", ld::VC)
+            || !has(&document, "type", "VerifiableCredential")
+        {
+            return Err(Error::invalid(
+                "invalid credential identifier, context or type",
+            ));
+        }
+        let types = strings(&document["type"])?;
+        if types.len() > 2 {
+            return Err(Error::invalid("at most two credential types are allowed"));
+        }
+        let kind = types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|&s| s != "VerifiableCredential")
+            .unwrap_or("VerifiableCredential")
+            .to_owned();
+        if kind.len() > 100 {
+            return Err(Error::invalid("credential type too long"));
+        }
+        let issued = parse_time(field(&document, "issuanceDate")?)?;
+        let expires = time_field(&document, "expirationDate")?;
+        if kind == "NutsOrganizationCredential" || kind == "NutsAuthorizationCredential" {
+            if !has(&document, "@context", ld::NUTS)
+                || id
+                    .split_once('#')
+                    .is_none_or(|(did, s)| did != issuer || s.is_empty())
+                || !subject.starts_with("did:")
+            {
+                return Err(Error::invalid("invalid Nuts credential ID or context"));
+            }
+            if kind == "NutsOrganizationCredential" {
+                for key in ["name", "city"] {
+                    if field(&cs["organization"], key)?.trim().is_empty() {
+                        return Err(Error::invalid("empty organization field"));
+                    }
+                }
+            } else {
+                validate_authorization(cs)?;
+            }
+        }
+        if kind == "X509Credential" {
+            let jws = Compact::parse(
+                raw.as_str()
+                    .ok_or_else(|| Error::invalid("X509Credential requires a JWT"))?,
+            )?;
+            nuts_vdr::validate_x509_assertions(&issuer, cs, &jws.header, issued, expires)?;
+        }
+        if document.get("credentialStatus").is_some() {
+            if !has(&document, "@context", ld::STATUS)
+                || values(&document["credentialStatus"]).is_empty()
+                || values(&document["credentialStatus"]).len() > 4
+            {
+                return Err(Error::invalid("invalid status context or count"));
+            }
+            for entry in values(&document["credentialStatus"]) {
+                crate::status::Entry::parse(entry)?;
+            }
+        }
+        let proof_type = if let Some(token) = raw.as_str() {
+            Compact::parse(token)?.alg()?.to_owned()
+        } else {
+            values(&raw["proof"])
+                .first()
+                .and_then(|p| p["type"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Ok(Self {
+            raw,
+            proof_type,
+            document,
+            id,
+            issuer,
+            subject,
+            kind,
+            issued,
+            expires,
+        })
+    }
+}
+fn validate_authorization(cs: &Value) -> Result<()> {
+    if field(cs, "purposeOfUse")?.trim().is_empty() {
+        return Err(Error::invalid("missing purpose of use"));
+    }
+    for r in values(&cs["resources"]) {
+        let ops = values(&r["operations"]);
+        if field(r, "path")?.trim().is_empty()
+            || ops.is_empty()
+            || ops.iter().any(|v| {
+                v.as_str().is_none_or(|s| {
+                    !matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "read"
+                            | "vread"
+                            | "update"
+                            | "patch"
+                            | "delete"
+                            | "history"
+                            | "create"
+                            | "search"
+                            | "document"
+                    )
+                })
+            })
+        {
+            return Err(Error::invalid("invalid resource path or operation"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn peek_claims(token: &str) -> Result<Value> {
+    Compact::parse(token)?;
+    let segment = token
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| Error::invalid("invalid JWT"))?;
+    strict_json(&unb64(segment)?)
+}
+pub(crate) fn decode_document(raw: &Value) -> Result<Value> {
+    if let Some(token) = raw.as_str() {
+        from_claims(&peek_claims(token)?)
+    } else {
+        normalize_subject(raw.clone())
+    }
+}
+fn normalize_subject(mut doc: Value) -> Result<Value> {
+    if doc["credentialSubject"].is_array() {
+        let [one] = values(&doc["credentialSubject"]) else {
+            return Err(Error::invalid("expected one credential subject"));
+        };
+        doc["credentialSubject"] = one.clone();
+    }
+    if !doc["credentialSubject"].is_object() {
+        return Err(Error::invalid("missing credential subject"));
+    }
+    Ok(doc)
+}
+fn merge(doc: &mut Value, key: &str, val: &str) -> Result<()> {
+    if doc.get(key).is_some_and(|s| s != val) {
+        return Err(Error::invalid("JWT and VC claims conflict"));
+    }
+    doc[key] = val.into();
+    Ok(())
+}
+fn from_claims(claims: &Value) -> Result<Value> {
+    let mut doc = normalize_subject(claims["vc"].clone())?;
+    if doc.get("proof").is_some() {
+        return Err(Error::invalid(
+            "JWT credentials may not contain nested proofs",
+        ));
+    }
+    merge(&mut doc, "issuer", field(claims, "iss")?)?;
+    merge(&mut doc, "id", field(claims, "jti")?)?;
+    if let Some(sub) = claims.get("sub") {
+        merge(
+            &mut doc["credentialSubject"],
+            "id",
+            sub.as_str()
+                .ok_or_else(|| Error::invalid("invalid JWT subject"))?,
+        )?;
+    }
+    let nbf = number(claims, "nbf")?
+        .or(number(claims, "iat")?)
+        .ok_or_else(|| Error::invalid("missing JWT issuance time"))?;
+    for (name, t) in [
+        ("issuanceDate", Some(nbf)),
+        ("expirationDate", number(claims, "exp")?),
+    ] {
+        if let Some(epoch) = t {
+            if time_field(&doc, name)?.is_some_and(|v| v != epoch) {
+                return Err(Error::invalid("JWT and VC dates conflict"));
+            }
+            doc[name] = timestamp(epoch)?.into();
+        }
+    }
+    Ok(doc)
+}
+impl Vcr {
+    pub async fn issue(&self, request: &Value) -> Result<Credential> {
+        let issuer = field(request, "issuer")?;
+        if !issuer.starts_with("did:web:")
+            || request.get("visibility").is_some()
+            || request.get("publishToNetwork").is_some()
+        {
+            return Err(Error::invalid("unsupported issuer or network option"));
+        }
+        let expires = time_field(request, "expirationDate")?;
+        let status = match request.get("withStatusList2021Revocation") {
+            Some(Value::Bool(b)) => *b,
+            None if expires.is_some() => false,
+            _ => {
+                return Err(Error::invalid(
+                    "withStatusList2021Revocation is required without expirationDate",
+                ));
+            }
+        };
+        let signer = self.vdr.signer(issuer).await?;
+        let mut template = request.clone();
+        if status {
+            template["credentialStatus"] = self.allocate_status(issuer).await?
+        } else if request.get("credentialStatus").is_some() {
+            return Err(Error::invalid("custom status entries are not supported"));
+        }
+        let credential = self.sign_template(&signer, &template).await?;
+        self.store_issued(&credential).await?;
+        Ok(credential)
+    }
+    /// For ephemeral self-attested credentials and issuer transactions.
+    pub async fn sign_template(&self, signer: &Signer, template: &Value) -> Result<Credential> {
+        let mut contexts = strings(&template["@context"])?;
+        if contexts.is_empty() {
+            contexts.push(ld::NUTS.into())
+        }
+        if !contexts.iter().any(|c| c == ld::VC) {
+            contexts.insert(0, ld::VC.into())
+        }
+        let mut types = strings(&template["type"])?;
+        if types.is_empty() {
+            return Err(Error::invalid("missing credential type"));
+        }
+        if !types.iter().any(|t| t == "VerifiableCredential") {
+            types.push("VerifiableCredential".into())
+        }
+        if types.len() > 2 {
+            return Err(Error::invalid("expected one additional credential type"));
+        }
+        let issued = now();
+        let expires = time_field(template, "expirationDate")?;
+        if expires.is_some_and(|t| t <= issued) {
+            return Err(Error::invalid("expiration must be in the future"));
+        }
+        let cs = normalize_subject(template.clone())?["credentialSubject"].take();
+        let subject = field(&cs, "id")?.to_owned();
+        if !subject.starts_with("did:") || subject.len() > 370 || subject.contains(['#', '?', ' '])
+        {
+            return Err(Error::invalid("invalid credential subject DID"));
+        }
+        let mut doc = json!({"@context":contexts,"type":singleton(types),"id":id(&signer.did),"issuer":signer.did,"issuanceDate":timestamp(issued)?,"credentialSubject":cs});
+        if let Some(t) = expires {
+            doc["expirationDate"] = timestamp(t)?.into()
+        }
+        if let Some(status) = template.get("credentialStatus") {
+            doc["credentialStatus"] = status.clone();
+            if !has(&doc, "@context", ld::STATUS) {
+                doc["@context"]
+                    .as_array_mut()
+                    .ok_or_else(Error::internal)?
+                    .push(ld::STATUS.into())
+            }
+        }
+        let raw = match template
+            .get("format")
+            .map(|v| v.as_str().unwrap_or("invalid"))
+            .unwrap_or("ldp_vc")
+        {
+            "ldp_vc" => {
+                self.contexts
+                    .sign(doc.clone(), signer, json!({"created":doc["issuanceDate"]}))
+                    .await?
+            }
+            "jwt_vc" => {
+                let mut vc = json!({"@context":doc["@context"],"type":values(&doc["type"]),"credentialSubject":[doc["credentialSubject"]]});
+                if let Some(status) = doc.get("credentialStatus") {
+                    vc["credentialStatus"] = json!(values(status))
+                }
+                let mut claims = json!({"jti":doc["id"],"iss":signer.did,"sub":subject,"iat":issued,"nbf":issued,"vc":vc});
+                if let Some(t) = expires {
+                    claims["exp"] = t.into()
+                }
+                signer.key.jwt(&signer.kid, &claims)?.into()
+            }
+            _ => return Err(Error::invalid("unsupported credential format")),
+        };
+        if raw.is_object() {
+            doc = raw.clone()
+        }
+        Credential::from_document(raw, doc)
+    }
+    /// Authentication and profile checks without an outbound status fetch.
+    /// Used for status list credentials which must not themselves refer to
+    /// another status list.
+    pub(crate) async fn authenticate_credential(&self, raw: &Value, at: i64) -> Result<Credential> {
+        let document = if let Some(token) = raw.as_str() {
+            let jws = Compact::parse(token)?;
+            let fallback;
+            let kid = match jws.header.get("kid") {
+                Some(Value::String(k)) if k.starts_with("did:jwk:") && !k.contains('#') => {
+                    fallback = format!("{k}#0");
+                    &fallback
+                }
+                Some(Value::String(k)) => k,
+                None => {
+                    let peek = peek_claims(token)?;
+                    let issuer = field(&peek, "iss")?;
+                    if !issuer.starts_with("did:jwk:") {
+                        return Err(Error::invalid("missing signing key ID"));
+                    }
+                    fallback = format!("{issuer}#0");
+                    &fallback
+                }
+                _ => return Err(Error::invalid("invalid signing key ID")),
+            };
+            let key = self
+                .vdr
+                .key(kid, "assertionMethod", Some(&jws.header))
+                .await?;
+            let claims = jws.claims(&key)?;
+            if kid.split_once('#').map(|x| x.0) != Some(field(&claims, "iss")?)
+                || number(&claims, "iat")?.is_some_and(|t| t > at.saturating_add(5))
+            {
+                return Err(Error::invalid(
+                    "credential issuer or issuance time mismatch",
+                ));
+            }
+            from_claims(&claims)?
+        } else {
+            self.contexts.verify(&self.vdr, raw, true).await?;
+            let p = proof(raw)?;
+            lifetime(
+                parse_time(field(p, "created")?)?,
+                time_field(p, "expires")?,
+                at,
+            )?;
+            normalize_subject(raw.clone())?
+        };
+        let credential = Credential::from_document(raw.clone(), document)?;
+        lifetime(credential.issued, credential.expires, at)?;
+        Ok(credential)
+    }
+    pub async fn verify_credential(&self, raw: &Value, at: i64) -> Result<Credential> {
+        let credential = self.authenticate_credential(raw, at).await?;
+        if self.revoked(&credential).await? {
+            return Err(Error::invalid("credential is revoked"));
+        }
+        Ok(credential)
+    }
+    /// The issuer and subject are authenticated by the *enclosing* signed
+    /// presentation. This path is never used for standalone credentials.
+    pub(crate) fn holder_assertion(
+        &self,
+        raw: &Value,
+        holder: &str,
+        at: i64,
+    ) -> Result<Credential> {
+        let doc = normalize_subject(raw.clone())?;
+        if doc.get("proof").is_some()
+            || doc["issuer"] != holder
+            || doc["credentialSubject"]["id"] != holder
+            || doc.get("credentialStatus").is_some()
+        {
+            return Err(Error::invalid("invalid holder assertion"));
+        }
+        let credential = Credential::from_document(raw.clone(), doc)?;
+        lifetime(credential.issued, credential.expires, at)?;
+        Ok(credential)
+    }
+}

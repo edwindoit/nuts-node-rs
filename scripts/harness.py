@@ -57,12 +57,13 @@ class Node:
         self.identity = self.pub
         self.ca = None
     @contextmanager
-    def run(self, *extra, prepare=None, workdir=None):
+    def run(self, *extra, prepare=None, workdir=None, issuer_driver=False):
         with tempfile.TemporaryDirectory(prefix=f"nuts-{self.kind}-") as tmp:
             directory = Path(workdir or tmp)
             if prepare:
                 prepare(directory)
-            args = [str(self.binary),"server","--strictmode=false","--didmethods=web",
+            binary=TOOLS/"nuts-offer-driver" if issuer_driver else self.binary
+            args = [str(binary),"server","--strictmode=false","--didmethods=web",
                     "--url="+self.identity, "--http.internal.address=127.0.0.1:"+str(self.api_port),
                     "--http.public.address=127.0.0.1:"+str(self.pub_port),
                     "--http.log=nothing", "--verbosity=warn", "--auth.authorizationendpoint.enabled=true"]
@@ -77,7 +78,8 @@ class Node:
                 env["NUTS_INTEROP_CA"]=str(self.ca)
             with (directory/"process.log").open("wb") as log:
                 self.started = time.perf_counter_ns()
-                self.process = subprocess.Popen(args, cwd=directory, env=env, stdout=log, stderr=log)
+                self.process = subprocess.Popen(args, cwd=directory, env=env, stdout=log, stderr=log,
+                                                stdin=subprocess.PIPE if issuer_driver else subprocess.DEVNULL)
                 try:
                     deadline = time.monotonic()+15
                     while time.monotonic()<deadline:
@@ -93,6 +95,8 @@ class Node:
                     self.start_ms = (time.perf_counter_ns()-self.started)/1e6
                     yield self
                 finally:
+                    if self.process.stdin:
+                        self.process.stdin.close()
                     if self.process.poll() is None:
                         self.process.send_signal(signal.SIGINT)
                         try:

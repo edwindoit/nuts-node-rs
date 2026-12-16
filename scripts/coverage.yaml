@@ -5,11 +5,17 @@ api:
   vdr/v1.yaml: Excluded did:nuts
   monitoring/v1.yaml: Implemented, Rust metrics and live SQL diagnostics
   crypto/v1.yaml: Implemented
+  vcr/vcr_v2.yaml: Implemented, web credentials
+  vcr/vcr_v2.yaml#searchVCs: Distributed registry, compact contexts
+  vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service binding
+  auth/iam.partial.yaml#statusList: Signed StatusList2021
   vdr/v2.yaml: Implemented, web subjects
 config:
   configfile: Implemented
   help: Implemented
   strictmode: Implemented
+  vcr.openid4vci: Implemented
+  jsonld.contexts: Pinned built-ins, local mappings and explicit remote allowlist
   url: Implemented
   didmethods: web only, default web
   datadir: Implemented

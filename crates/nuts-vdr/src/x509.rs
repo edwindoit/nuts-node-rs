@@ -126,6 +126,54 @@ fn matches(leaf: &X509Certificate<'_>, group: &str, key: &str, val: &str) -> boo
         _ => false,
     }
 }
+/// Check the claim subset and validity interval after JOSE chain and
+/// signature validation by the DID resolver.
+pub fn validate_x509_assertions(
+    issuer: &str,
+    subject: &Value,
+    header: &Value,
+    issued: i64,
+    expires: Option<i64>,
+) -> Result<()> {
+    let policy = issuer.strip_prefix("did:x509:").ok_or_else(invalid)?;
+    let certs = x5c(header)?;
+    let leaf = parse(certs.first().ok_or_else(invalid)?)?;
+    let validity = leaf.validity();
+    if issued < validity.not_before.timestamp()
+        || expires.is_none_or(|t| t > validity.not_after.timestamp())
+    {
+        return Err(invalid());
+    }
+    let mut clauses = std::collections::BTreeMap::new();
+    for clause in policy.split("::").skip(1) {
+        let mut words = clause.split(':');
+        let group = words.next().ok_or_else(invalid)?;
+        while let Some(k) = words.next() {
+            let encoded = words.next().ok_or_else(invalid)?.replace('+', " ");
+            let val = percent_decode_str(&encoded)
+                .decode_utf8()
+                .map_err(|_| invalid())?
+                .into_owned();
+            if clauses.insert((group, k), val).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    for (group, assertions) in subject.as_object().ok_or_else(invalid)? {
+        if group == "id" {
+            continue;
+        }
+        for (k, v) in assertions.as_object().ok_or_else(invalid)? {
+            if clauses
+                .get(&(group.as_str(), k.as_str()))
+                .is_none_or(|s| v != s)
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

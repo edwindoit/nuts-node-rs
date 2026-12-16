@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_nuts.sql"),
     include_str!("../migrations/002_runtime.sql"),
     include_str!("../migrations/003_subject.sql"),
+    include_str!("../migrations/004_registry.sql"),
 ];
 
 #[derive(Clone)]
@@ -207,6 +208,26 @@ impl Store {
         let row:Option<String>=sqlx::query_scalar("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND expires_at>$3 RETURNING payload")
             .bind(space).bind(digest(key)).bind(now()).fetch_optional(&self.pool).await?;
         decode(row)
+    }
+    /// Atomically advance a live single-use protocol session. A competing
+    /// request cannot consume a challenge after it has been rotated.
+    pub async fn transition<T: Serialize>(
+        &self,
+        space: &str,
+        key: &str,
+        old: &T,
+        next: Option<&T>,
+    ) -> Result<bool> {
+        let name = digest(key);
+        let previous = serde_json::to_string(old)?;
+        let result = if let Some(value) = next {
+            sqlx::query("UPDATE nuts_session SET payload=$1 WHERE namespace=$2 AND name=$3 AND payload=$4 AND expires_at>$5")
+                .bind(serde_json::to_string(value)?).bind(space).bind(name).bind(previous).bind(now()).execute(&self.pool).await?
+        } else {
+            sqlx::query("DELETE FROM nuts_session WHERE namespace=$1 AND name=$2 AND payload=$3 AND expires_at>$4")
+                .bind(space).bind(name).bind(previous).bind(now()).execute(&self.pool).await?
+        };
+        Ok(result.rows_affected() == 1)
     }
     pub async fn prune(&self) -> Result<u64> {
         Ok(sqlx::query("DELETE FROM nuts_session WHERE expires_at<=$1")

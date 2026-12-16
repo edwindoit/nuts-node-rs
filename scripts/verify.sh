@@ -8,6 +8,9 @@ if [ -n "${NUTS_TEST_DATABASE:-}" ]; then
     cargo test -p nuts-storage --locked postgres -- --ignored
 fi
 cargo build --locked -p nuts-node
+if [ -n "${NUTS_TEST_DATABASE:-}" ] && [ -n "${NUTS_TEST_PG_TOOLS:-}" ]; then
+    python3 scripts/postgres.py
+fi
 if cargo tree -e normal --workspace --locked | grep -Eq ' (openssl(-sys)?|native-tls) v'; then
     echo "Unexpected TLS implementation" >&2
     exit 1
@@ -17,4 +20,9 @@ if [ -x "${ORACLE:-/tmp/nuts-tools/nuts}" ]; then
 fi
 if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     python3 scripts/vdr.py
+    python3 scripts/vcr.py
+    if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-offer-driver" ]; then
+        cargo build --locked -p nuts-node --example offer
+        python3 scripts/issuance.py
+    fi
 fi

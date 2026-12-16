@@ -31,3 +31,4 @@ tokio-util.workspace = true
 url.workspace = true
 zeroize.workspace = true
 nuts-vdr.workspace = true
+nuts-vcr.workspace = true

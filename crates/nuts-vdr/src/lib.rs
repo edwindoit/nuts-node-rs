@@ -17,6 +17,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub use x509::validate_x509_assertions;
 
 const DID_CONTEXT: &str = "https://www.w3.org/ns/did/v1";
 const JWS_CONTEXT: &str = "https://w3c-ccg.github.io/lds-jws2020/contexts/lds-jws2020-v1.json";

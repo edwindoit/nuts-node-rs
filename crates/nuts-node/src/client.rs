@@ -51,18 +51,16 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
     let parts = args.iter().map(String::as_str).collect::<Vec<_>>();
     let mut method = Method::GET;
     let mut body = None;
-    let mut query = None;
     let path = match parts.as_slice() {
         ["status"] => vec!["status", "diagnostics"],
         ["vdr", "resolve", did] => vec!["internal", "vdr", "v2", "did", did],
         ["vcr", op @ ("trust" | "untrust"), kind, issuer] => {
-            if *op == "trust" {
-                method = Method::POST;
-                body = Some(json!({"issuer":issuer,"credentialType":kind}))
+            method = if *op == "trust" {
+                Method::POST
             } else {
-                method = Method::DELETE;
-                query = Some([("issuer", *issuer), ("credentialType", *kind)])
-            }
+                Method::DELETE
+            };
+            body = Some(json!({"issuer":issuer,"credentialType":kind}));
             vec!["internal", "vcr", "v2", "verifier", "trust"]
         }
         ["vcr", op @ ("list-trusted" | "list-untrusted"), kind] => vec![
@@ -76,15 +74,16 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
         ["vcr", "issue", context, kind, issuer, subject] => {
             method = Method::POST;
             let subject: Value = serde_json::from_str(subject)?;
-            let mut req = json!({"type":one_or_many(kind),"issuer":issuer,"credentialSubject":subject,"publishToNetwork":cfg.flag("publish")});
+            let mut req =
+                json!({"type":one_or_many(kind),"issuer":issuer,"credentialSubject":subject});
             if !context.is_empty() {
                 req["@context"] = one_or_many(context);
             }
             if !cfg.get("expiration").is_empty() {
                 req["expirationDate"] = cfg.get("expiration").into();
             }
-            if cfg.flag("publish") {
-                req["visibility"] = cfg.get("visibility").into();
+            if cfg.get("expiration").is_empty() {
+                req["withStatusList2021Revocation"] = true.into();
             }
             body = Some(req);
             vec!["internal", "vcr", "v2", "issuer", "vc"]
@@ -105,9 +104,6 @@ pub async fn run(args: &[String], cfg: Config) -> Result<()> {
     let mut req = client.request(method, url);
     if let Some(body) = body {
         req = req.json(&body)
-    }
-    if let Some(query) = query {
-        req = req.query(&query)
     }
     if !token.trim().is_empty() {
         req = req.bearer_auth(token.trim())
