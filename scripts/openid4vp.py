@@ -30,12 +30,12 @@ def params(url):
     return dict(parse_qsl(urlsplit(url).query,strict_parsing=True))
 
 def run(server,client,postgres=False):
-    from postgres import database
+    from postgres import database_flags
     a,b=Node(server),Node(client)
     with ExitStack() as stack:
         stack.enter_context(tls_nodes(a,b))
         for node in (a,b):
-            flags=["--storage.sql.connection="+stack.enter_context(database())] if postgres else []
+            flags=database_flags(stack,node,postgres)
             stack.enter_context(node.run(*flags,prepare=policy if node is a else None))
         a.create("as")
         _,did=organization(b,"app")
@@ -126,5 +126,5 @@ def run(server,client,postgres=False):
 if __name__=="__main__":
     for pair in [("go","rust"),("rust","go"),("rust","rust")]:
         run(*pair)
-    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
-        run("rust","rust",True)
+        if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+            run(*pair,postgres=True)

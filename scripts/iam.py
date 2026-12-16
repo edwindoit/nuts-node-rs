@@ -1,6 +1,6 @@
 """RFC 021 over ephemeral HTTPS, with the original policy and both proof formats."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json
@@ -91,11 +91,12 @@ def negative(a,subject,issuer,url,data):
         assert "verification" in exchange(".".join([h,p,("x" if s[0]!="x" else "y")+s[1:]]))
 
 def interop(server,client,postgres=False):
-    from postgres import database
+    from postgres import database_flags
     a,b=Node(server),Node(client)
-    with tls_nodes(a,b),(database() if postgres else nullcontext()) as db:
-        flags=["--storage.sql.connection="+db] if db else []
-        with a.run(*flags,prepare=policy),b.run():
+    with tls_nodes(a,b),ExitStack() as stack:
+        sa=database_flags(stack,a,postgres)
+        sb=database_flags(stack,b,postgres)
+        with a.run(*sa,prepare=policy),b.run(*sb):
             subject,_=a.create("vendorA")
             client,did=organization(b,"vendorB")
             issuer=a.identity+"/oauth2/"+subject
@@ -233,6 +234,6 @@ def external():
 if __name__=="__main__":
     for pair in [("go","rust"),("rust","go"),("rust","rust")]:
         interop(*pair)
-    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
-        interop("rust","rust",True)
+        if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+            interop(*pair,postgres=True)
     external()

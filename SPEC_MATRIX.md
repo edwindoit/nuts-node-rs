@@ -42,6 +42,8 @@ Diagnostics count distributed, issued and wallet credentials independently. The 
 
 W3C trace context is extracted on inbound requests. The client propagates `traceparent`, omits baggage and uses the span name `http-client`. Database spans use `sqlx.query` in place of Go's `gorm.Query`. They report the database engine and operation without query text or parameters.
 
+The first low-volume OTLP batch can take two configured intervals on the Rust async exporter. In the local check, the first traces arrived after about 10 seconds on Rust and 5 seconds on Go with default settings. The RFC 021 fixture sets `OTEL_BSP_SCHEDULE_DELAY=1000` on both servers. The same check then took about 2 seconds on Rust and 1 second on Go. Allow for this startup delay when checking a newly started node.
+
 ## Cryptography and PKI
 
 DPoP checks the scheme and port. The bare host and URI form from the v6 Nginx module implies HTTPS. Proofs have a 60-second window plus bounded clock skew. The node blocks link-local metadata in every mode. Local development permits HTTP and loopback. Private address ranges require an explicit CIDR grant. HTTP redirects and proxy environment variables are disabled.

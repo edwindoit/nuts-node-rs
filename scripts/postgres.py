@@ -28,6 +28,16 @@ def database():
     finally:
         run("dropdb")
 
+def database_flags(stack,node,postgres):
+    """Assign one fresh database to this node for the lifetime of stack."""
+    if not postgres:
+        return []
+    dsn=stack.enter_context(database())
+    if node.kind=="go":
+        # The pinned Go migrations require the postgres URL scheme.
+        dsn=dsn.replace("postgresql://","postgres://",1)
+    return ["--storage.sql.connection="+dsn]
+
 def main():
     n=Node("rust")
     with database() as dsn,n.run("--crypto.storage=sql","--storage.sql.connection="+dsn):

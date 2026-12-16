@@ -1,5 +1,5 @@
 """Restart tests use distinct temporary data directories and PostgreSQL databases."""
-from contextlib import closing, nullcontext
+from contextlib import closing, ExitStack, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -254,15 +254,26 @@ def replicas(postgres):
           "subject, ordered trust, 24 status positions, one revocation and one DPoP consumption")
 
 
-def browser():
+def browser(postgres=False):
     a,b=Node("rust"),Node("rust")
-    with tls_nodes(a,b),tempfile.TemporaryDirectory() as work,tempfile.TemporaryDirectory() as server:
+    with tls_nodes(a,b),tempfile.TemporaryDirectory() as work,tempfile.TemporaryDirectory() as server,ExitStack() as stack:
+        connections={path:stack.enter_context(database()) for path in (work,server)} if postgres else {}
+        def flags(path):
+            result=["--crypto.storage=sql"]
+            if postgres:
+                result.append("--storage.sql.connection="+connections[path])
+            return result
         def sessions(path=work):
+            if postgres:
+                psql=Path(os.environ["NUTS_TEST_PG_TOOLS"])/"psql"
+                query="SELECT coalesce(json_object_agg(namespace,payload::json), '{}'::json) FROM nuts_session"
+                raw=subprocess.check_output([psql,"-XAtq","-v","ON_ERROR_STOP=1","--dbname",connections[path],
+                                             "-c",query],timeout=10)
+                return json.loads(raw)
             with sql(path) as db:
                 return {k:json.loads(v) for k,v in db.execute("select namespace,payload from nuts_session")}
         req={"authorization_server":a.identity+"/oauth2/as","scope":"two","preauthorized_user":USER,"redirect_uri":APP}
-        flags=["--crypto.storage=sql"]
-        with a.run(*flags,workdir=server,prepare=policy),b.run(*flags,workdir=work):
+        with a.run(*flags(server),workdir=server,prepare=policy),b.run(*flags(work),workdir=work):
             a.create("as")
             organization(b,"app")
             start=b.internal(A+"app/request-user-access-token","POST",req)
@@ -276,19 +287,19 @@ def browser():
             assert all(isinstance(rows[space],str) for space in ["iam.client","iam.jar","iam.wallet"])
             assert all(s not in str(rows) for s in [cookie.split("=")[1],USER["name"],start["session_id"]])
         # Both the authorization request and the employee wallet survive restart.
-        with b.run(*flags,workdir=work):
+        with b.run(*flags(work),workdir=work):
             assert b.internal(access)==PENDING
-            with a.run(*flags,workdir=server):
+            with a.run(*flags(server),workdir=server):
                 wallet,_=get(a,authorize)
                 rows=sessions(server)
                 assert isinstance(rows["iam.verifier"],str)
                 assert b.identity not in str(rows)
-            with a.run(*flags,workdir=server):
+            with a.run(*flags(server),workdir=server):
                 callback,_=get(b,wallet,cookie)
                 rows=sessions(server)
                 assert "iam.verifier" not in rows and isinstance(rows["iam.code"],str)
                 assert all(s not in str(rows) for s in [b.identity,USER["name"],params(callback)["state"],params(callback)["code"]])
-            with a.run(*flags,workdir=server):
+            with a.run(*flags(server),workdir=server):
                 assert get(b,callback)[0]==APP
                 rows=sessions(server)
                 assert "iam.code" not in rows and isinstance(rows["iam.server"],str)
@@ -296,7 +307,7 @@ def browser():
             rows=sessions()
             assert "iam.client" not in rows and "iam.jar" not in rows
             assert isinstance(rows["iam.result"]["Ready"],str)
-        with a.run(*flags,workdir=server),b.run(*flags,workdir=work):
+        with a.run(*flags(server),workdir=server),b.run(*flags(work),workdir=work):
             result=b.internal(access)
             token=result["access_token"]
             assert token not in str(rows) and start["session_id"] not in str(rows)
@@ -304,7 +315,8 @@ def browser():
             assert projected["active"] and projected["employee_name"]==USER["name"]
             assert "iam.result" not in sessions()
             b.internal(access,status=404)
-    print("PASS  encrypted browser grants and evidence, four server and two client restarts, one-use result")
+    print("PASS  encrypted browser grants and evidence on","PostgreSQL" if postgres else "SQLite",
+          "four server and two client restarts, one-use result")
 
 if __name__=="__main__":
     restart("fs")
@@ -313,8 +325,10 @@ if __name__=="__main__":
     restore("sql")
     replicas(False)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        restart("fs",True)
         restart("sql",True)
         restore("fs",True)
         restore("sql",True)
         replicas(True)
+        browser(True)
     browser()

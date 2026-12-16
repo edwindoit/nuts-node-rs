@@ -189,6 +189,28 @@ def mutual():
         assert a.resolve(b.did)["document"]["id"]==b.did
     print("PASS  required mTLS on issuance and anonymous HTTPS for DID resolution")
 
+def mixed_offers(postgres,mutual_tls):
+    from postgres import database_flags
+    g,r=Node("go"),Node("rust")
+    with ExitStack() as stack:
+        d=stack.enter_context(tempfile.TemporaryDirectory())
+        stack.enter_context(tls_nodes(g,r,mutual=mutual_tls))
+        go_options=identity_flags(g)+["--tls.truststorefile="+str(g.ca)]+database_flags(stack,g,postgres)
+        r.storage_args=database_flags(stack,r,postgres)
+        if postgres:
+            r.storage_args.append("--crypto.storage=sql")
+        r.mutual=mutual_tls
+        stack.enter_context(r.run(*r.storage_args,*(identity_flags(r) if mutual_tls else []),workdir=d))
+        stack.enter_context(g.run(*go_options,issuer_driver=True))
+        provision(g)
+        provision(r)
+        for organization_credential in (False,True):
+            deliver(r,g,d,organization_credential)
+            deliver(g,r,d,organization_credential)
+        assert r.resolve(g.did)["document"]["id"]==g.did
+        assert g.resolve(r.did)["document"]["id"]==r.did
+    print("PASS  bidirectional OpenID4VCI", "PostgreSQL" if postgres else "SQLite", "mTLS" if mutual_tls else "TLS")
+
 def main():
     counters(False)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
@@ -197,16 +219,9 @@ def main():
         fallback(kind)
         references(kind)
     mutual()
-    g,r=Node("go"),Node("rust")
-    with tempfile.TemporaryDirectory() as d,tls_nodes(g,r),r.run(workdir=d),g.run(
-            "--tls.certfile="+str(g.ca)+".client","--tls.certkeyfile="+str(g.ca)+".key",
-            "--tls.truststorefile="+str(g.ca),issuer_driver=True):
-        provision(g)
-        provision(r)
-        deliver(r,g,d)
-        deliver(g,r,d)
-        deliver(r,g,d,True)
-        deliver(g,r,d,True)
+    mixed_offers(False,False)
+    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        mixed_offers(True,True)
     a,b=Node("rust"),Node("rust")
     with tempfile.TemporaryDirectory() as d,tls_nodes(a,b),a.run(workdir=d),b.run():
         provision(a)

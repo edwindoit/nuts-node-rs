@@ -8,7 +8,7 @@ The [compatibility matrix](SPEC_MATRIX.md) covers all 105 OpenAPI operations. Th
 
 ## Build
 
-Use a Rust toolchain with Cargo, a C compiler and CMake for the bundled cryptography and SQLite builds. The workspace declares Rust 1.90 and the 2024 edition. Use the checked-in lockfile.
+Use a Rust toolchain with Cargo, a C compiler and CMake for the bundled cryptography and SQLite builds. The workspace declares Rust 1.90 and the 2024 edition. Use the checked-in lockfile. If a new rustup installation is missing from your shell path, run `. "$HOME/.cargo/env"` first.
 
 ```sh
 rustup component add clippy rustfmt

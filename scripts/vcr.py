@@ -1,5 +1,7 @@
 """HTTPS interop for both proof formats and signed StatusList2021 credentials."""
 import base64
+from contextlib import ExitStack
+import os
 import copy
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
@@ -152,9 +154,13 @@ def local(node):
     assert did in node.internal(B+"/verifier/"+KIND+"/trusted")
     print("PASS  status allocation race, wallet filtering and trust management")
 
-def main():
+def interop(postgres):
+    from postgres import database_flags
     g,r=Node("go"),Node("rust")
-    with tls_nodes(g,r),g.run(),r.run():
+    with ExitStack() as stack:
+        stack.enter_context(tls_nodes(g,r))
+        for node in (g,r):
+            stack.enter_context(node.run(*database_flags(stack,node,postgres)))
         gd=g.create("go")[1]["id"]
         rd=r.create("rust")[1]["id"]
         for a,b,i,h in [(g,r,gd,rd),(r,g,rd,gd)]:
@@ -162,6 +168,9 @@ def main():
                 exchange(a,b,i,h,b.kind,fmt)
         revocation_views(g)
         local(r)
+    print("PASS  bidirectional VCR", "PostgreSQL" if postgres else "SQLite")
 
 if __name__=="__main__":
-    main()
+    interop(False)
+    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        interop(True)

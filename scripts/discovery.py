@@ -1,5 +1,5 @@
 """Pinned discovery shell assertions and cross-implementation directory checks."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import sqlite3
 import tempfile
@@ -47,13 +47,12 @@ def post(node,token,status):
     return node.public(P,"POST",json.dumps(token),{"Content-Type":"application/json"},status=status)
 
 def interop(server,client,postgres=False):
-    from postgres import database
+    from postgres import database_flags
     a,b=Node(server),Node(client)
-    with tls_nodes(a,b), (database() if postgres else nullcontext()) as db:
-        if db and server=="go":
-            db=db.replace("postgresql://","postgres://",1)
-        extra=["--storage.sql.connection="+db] if db else []
-        with a.run("--discovery.server.ids="+S,*extra,prepare=service(a)),b.run("--discovery.client.refreshinterval=500ms",prepare=service(a)):
+    with tls_nodes(a,b),ExitStack() as stack:
+        sa=database_flags(stack,a,postgres)
+        sb=database_flags(stack,b,postgres)
+        with a.run("--discovery.server.ids="+S,*sa,prepare=service(a)),b.run("--discovery.client.refreshinterval=500ms",*sb,prepare=service(a)):
             assert a.internal(I)==b.internal(I)
             assert a.public(P)=={"timestamp":0,"seed":"","entries":{}}
             a.public("/discovery/unknown",status=404)
@@ -259,9 +258,9 @@ def refresh():
 if __name__=="__main__":
     for pair in [("go","go"),("go","rust"),("rust","go"),("rust","rust")]:
         interop(*pair)
+        if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+            interop(*pair,postgres=True)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
-        interop("rust","go",postgres=True)
-        interop("go","rust",postgres=True)
         replicated_renewal(True)
     rollover()
     refresh()

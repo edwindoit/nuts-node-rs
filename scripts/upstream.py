@@ -7,17 +7,24 @@ import re
 import shlex
 import subprocess
 import tempfile
+import yaml
 from harness import REF,ROOT,TOOLS,Node,tls_nodes,call
 
 SUITES = REF/"e2e-tests"
 
-def shell(suite, a, b=None, *, script="run-test.sh", collector=None, x509=None):
+def shell(suite, a, b=None, *, script="run-test.sh", collector=None, x509=None, replica=None):
     """Adapt only the named fixture, keeping all pinned success and failure branches."""
     directory=SUITES/suite
     assert suite in {"discovery","ops/create-subject","oauth-flow/statuslist2021",
-                     "oauth-flow/openid4vp","oauth-flow/rfc021","oauth-flow/didx509"}
+                     "oauth-flow/openid4vp","oauth-flow/rfc021","oauth-flow/didx509",
+                     "clustering/redis","clustering/memcached"}
     text = (directory/script).read_text()
     util = (SUITES/"util.sh").read_text()
+    # The harness owns process cleanup. Preserve the suite's failure code
+    # without invoking Docker or stopping containers on the test machine.
+    util, exits = re.subn(r"(?ms)^function exitWithDockerLogs \{.*?^\}",
+                          'function exitWithDockerLogs { exit "$1"; }', util)
+    assert exits == 1
     # A port in a did:web identifier is %3A. A second encoding is needed
     # when that identifier is itself an HTTP path parameter in these tests.
     util=util.replace('issuer/vc/${2//#/%23}', 'issuer/vc/$(urlencode "$2")')
@@ -45,12 +52,18 @@ def shell(suite, a, b=None, *, script="run-test.sh", collector=None, x509=None):
         text,n=re.subn(r'CREDENTIAL=\$\(docker run .*?\)',lambda _: 'CREDENTIAL=$('+shlex.join(x509)+' "$VENDOR_A_DID")',
                        text.replace('$(pwd)','.'),count=1,flags=re.S)
         assert n==1
-    if suite in ("oauth-flow/openid4vp","oauth-flow/rfc021"):
+    if suite.startswith("clustering/"):
+        # The primary issues the grant. Read it through the other process.
+        assert replica and replica.identity == a.identity and replica.api != a.api
+        endpoint = "/internal/auth/v2/accesstoken/introspect"
+        assert text.count("http://localhost:18081"+endpoint) == 1
+        text = text.replace("http://localhost:18081"+endpoint, replica.api+endpoint)
+    if suite in ("oauth-flow/openid4vp","oauth-flow/rfc021") or replica:
         host=("resource:80" if a.kind=="rust" else "resource") if suite.endswith("openid4vp") else "nodeA"
-        adapter=shlex.join(["node",str(ROOT/"scripts/resource.mjs"),str(SUITES/"scripts/oauth2.js"),a.api,host])
+        adapter=shlex.join(["node",str(ROOT/"scripts/resource.mjs"),str(SUITES/"scripts/oauth2.js"),(replica or a).api,host])
         text,n=re.subn(r"(?m)^RESPONSE=\$\((?:docker compose|\$db_dc) exec nodeB.* /?.*resource .*$",
                        lambda _: "RESPONSE=$("+adapter+")",text)
-        assert n==(1 if suite.endswith("openid4vp") else 2),n
+        assert n==(2 if suite.endswith("rfc021") else 1),n
     text=text.replace("https://nodeA/oauth2",a.identity+"/oauth2")
     text, count = re.subn(r"(?m)^[ \t]*(?:docker compose|\$db_dc) (?:up|down|rm|stop)\b[^\n]*", ":", text)
     assert count and not re.search(r"(?m)^(?!#).*?(?:docker (?:run|compose)|\$db_dc)",text),suite
@@ -85,14 +98,16 @@ def receiver():
             proc.wait(timeout=5)
 
 def configure(suite,server,which):
-    source=SUITES/"oauth-flow"/suite
+    source=SUITES/"clustering" if suite=="clustering" else SUITES/"oauth-flow"/suite
     def prepare(directory):
         if which=="nodeA":
             policy=directory/"config/policy/policy.json"
             policy.parent.mkdir(parents=True,exist_ok=True)
             file="accesspolicy.json" if suite=="didx509" else "node-A/presentationexchangemapping.json"
+            if suite=="clustering":
+                file="shared/presentationexchangemapping.json"
             policy.write_bytes((source/file).read_bytes())
-        if suite in ("rfc021","didx509"):
+        if suite in ("rfc021","didx509","clustering"):
             file="discovery.json" if suite=="didx509" else "shared/discovery/definition.json"
             doc=json.loads((source/file).read_text())
             doc["endpoint"]=server.identity+"/discovery/e2e-test"
@@ -111,27 +126,29 @@ def basic(kind):
     print("PASS  pinned ops/create-subject and oauth-flow/statuslist2021 assertions on",kind)
 
 def auth(server,client,postgres=False):
-    from postgres import database
+    from postgres import database_flags
     from iam import A,EMP
-    for suite in (["rfc021"] if postgres else ["openid4vp","rfc021"]):
+    for suite in ("openid4vp","rfc021"):
         a,b=Node(server),Node(client)
         with ExitStack() as stack:
             stack.enter_context(tls_nodes(a,b))
             collector=stack.enter_context(receiver()) if suite=="rfc021" else None
+            if collector:
+                compose=yaml.safe_load((SUITES/"oauth-flow/rfc021/docker-compose.yml").read_text())
             for node,name in [(a,"nodeA"),(b,"nodeB")]:
-                flags=[]
-                if postgres:
-                    db=stack.enter_context(database())
-                    if node.kind=="go":
-                        # goose accepts the postgres URL scheme only.
-                        db=db.replace("postgresql://","postgres://",1)
-                    flags.append("--storage.sql.connection="+db)
+                flags=database_flags(stack,node,postgres)
+                environment={}
                 if suite=="rfc021":
+                    # Match the tag's batch interval, including on an optimized node
+                    # that reaches the first trace check in less than a second.
+                    fixture=compose["services"][name+"-backend"]["environment"]
+                    assert fixture["NUTS_TRACING_SERVICENAME"]==name
+                    environment["OTEL_BSP_SCHEDULE_DELAY"]=fixture["OTEL_BSP_SCHEDULE_DELAY"]
                     if node is a:
                         flags.append("--discovery.server.ids=e2e-test")
                     flags.extend(["--tracing.insecure=true","--tracing.servicename="+name,
                                   "--tracing.endpoint="+collector])
-                stack.enter_context(node.run(*flags,prepare=configure(suite,a,name)))
+                stack.enter_context(node.run(*flags,prepare=configure(suite,a,name),environment=environment))
             out=shell("oauth-flow/"+suite,a,b,script="do-test.sh",collector=collector)
             assert "success!" in out
             if collector:
@@ -150,6 +167,25 @@ def auth(server,client,postgres=False):
                 result=b.internal(A+"vendorB/request-service-access-token","POST",req,{"Cache-Control":"no-cache"},status=None)
                 assert "access_token" not in result and result["status"]>=400
         print("PASS  pinned oauth-flow/"+suite,client,"->",server,"PostgreSQL" if postgres else "SQLite")
+
+def cluster(suite, client, postgres):
+    """Run the two identical application scenarios on SQL-backed replicas."""
+    from postgres import database_flags
+    a,replica,b=Node("rust"),Node("rust"),Node(client)
+    with ExitStack() as stack:
+        stack.enter_context(tls_nodes(a,replica,b))
+        replica.identity=a.identity
+        data=Path(stack.enter_context(tempfile.TemporaryDirectory()))/"data"
+        shared=["--datadir="+str(data),"--crypto.storage=sql","--discovery.server.ids=e2e-test",
+                *database_flags(stack,a,postgres)]
+        for node in (a,replica):
+            stack.enter_context(node.run(*shared,prepare=configure("clustering",a,"nodeA")))
+        stack.enter_context(b.run(*database_flags(stack,b,postgres),prepare=configure("clustering",a,"nodeB")))
+        report=shell("clustering/"+suite,a,b,replica=replica)
+        for expected in ("Vendor B registered","access token is active","employee_name claim is present","success!"):
+            assert expected in report, expected
+    print("PASS  pinned clustering/"+suite,"assertions",client,"-> Rust SQL replicas",
+          "PostgreSQL" if postgres else "SQLite")
 
 def x509(kind):
     from iam import A,introspect
@@ -173,6 +209,10 @@ if __name__=="__main__":
     for kind in ("go","rust"):
         basic(kind)
         x509(kind)
+        for suite in ("redis","memcached"):
+            cluster(suite,kind,False)
+            if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+                cluster(suite,kind,True)
     for pair in [("go","go"),("rust","rust"),("go","rust"),("rust","go")]:
         auth(*pair)
         if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):

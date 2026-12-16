@@ -7,7 +7,7 @@ import tempfile
 
 from harness import Node,tls_nodes
 from issuance import deliver,provision,identity_flags,rust_offer
-from postgres import database
+from postgres import database_flags
 from vcr import B,KIND,ORG
 
 CREDENTIAL_SUBJECT="https://www.w3.org/2018/credentials#credentialSubject"
@@ -123,9 +123,7 @@ def exercise(issuer,holder,postgres=False):
         stack.enter_context(tls_nodes(a,b))
         for node in [a,b]:
             node.workspace=stack.enter_context(tempfile.TemporaryDirectory())
-            node.storage_args=[]
-            if postgres and node is b:
-                node.storage_args.append("--storage.sql.connection="+stack.enter_context(database()))
+            node.storage_args=database_flags(stack,node,postgres)
             if node.kind=="go":
                 node.storage_args.extend(identity_flags(node)+["--tls.truststorefile="+str(node.ca)])
         stack.enter_context(a.run(*a.storage_args,workdir=a.workspace,issuer_driver=issuer=="go"))
@@ -190,3 +188,4 @@ if __name__=="__main__":
     exercise("go","rust")
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
         exercise("go","rust",True)
+        exercise("rust","go",True)

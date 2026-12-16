@@ -6,6 +6,7 @@ protocol and cryptographic behavior are checked separately in the flow suites.
 from urllib.parse import quote
 import json
 import os
+import re
 
 from harness import Node
 from iam import policy
@@ -88,13 +89,21 @@ def request(node, method, path, op, operation):
 def probe(node, specs):
     provision(node)
     results = {}
+    excluded = 0
     for methods in specs.values():
         for method, path, op, operation, state in methods:
             if state.startswith("Excluded"):
+                excluded += 1
+                if node.kind == "rust":
+                    # No v1 network, auth, didman or did:nuts route may be
+                    # reachable via either of the web-only listeners.
+                    target = re.sub(r"\{[^}]+\}", "absent", path)
+                    node.internal(target, method, status=404)
+                    node.public(target, method, status=404)
                 continue
             assert op not in results, op
             results[op] = request(node, method, path, op, operation)
-    assert len(results) == 69
+    assert len(results) == 69 and excluded == 36
     return results
 
 
@@ -107,7 +116,7 @@ def compare(go, rust, storage):
         assert rust[op] == expected, (op, expected, rust[op])
     if storage:
         print(f"PASS  {storage} {len(go)} pinned HTTP operations, {len(go)-len(EARLY_REJECTION)} matching "
-              f"minimal responses, {len(EARLY_REJECTION)} expected earlier rejections, both listeners")
+              f"minimal responses, {len(EARLY_REJECTION)} expected earlier rejections, 36 excluded on both listeners")
 
 
 def sqlite_pair(specs, announce=False):

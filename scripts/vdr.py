@@ -1,5 +1,7 @@
 """Differential subject, resolution, service and key tests against the tag."""
 import base64
+from contextlib import ExitStack
+import os
 import json
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
@@ -65,9 +67,13 @@ def service_ids(go, rust):
         assert node.internal(path+"?type=example") is None
     print("PASS  14 pinned numeric, nested and escaped service IDs and URI fragment matching")
 
-def main():
+def interop(postgres):
+    from postgres import database_flags
     go,rust=Node("go"),Node("rust")
-    with tls_nodes(go,rust),go.run(),rust.run():
+    with ExitStack() as stack:
+        stack.enter_context(tls_nodes(go,rust))
+        for node in (go,rust):
+            stack.enter_context(node.run(*database_flags(stack,node,postgres)))
         left,ldoc=subject_contract(go)
         right,rdoc=subject_contract(rust)
         assert rust.resolve(left)["document"]==ldoc
@@ -86,6 +92,53 @@ def main():
             node.public("/iam/"+did.rsplit(":",1)[1]+"/did.json",status=404)
         print("PASS  Go <-> Rust did:web over HTTPS, did:jwk, did:key and vdr/v2 lifecycle")
         service_ids(go, rust)
+    print("PASS  bidirectional VDR", "PostgreSQL" if postgres else "SQLite")
+
+def root_document(host,peer):
+    """Neither node creates a root DID through the tenant API. Build a root
+    fixture from a node-generated identity in a disposable, offline database.
+    Keep the real signing key and all of the corresponding SQL relationships."""
+    from contextlib import closing
+    from pathlib import Path
+    import sqlite3
+    from vcr import issue,verify
+
+    a,b=Node(host),Node(peer)
+    with TemporaryDirectory() as work,tls_nodes(a,b):
+        with a.run(workdir=work):
+            _,tenant=a.create("root-web")
+            a.public("/.well-known/did.json",status=404)
+        old=tenant["id"]
+        root=old.split(":iam:")[0]
+        expected=json.loads(json.dumps(tenant).replace(old,root))
+        with closing(sqlite3.connect(Path(work)/"data/sqlite.db")) as db,db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("PRAGMA defer_foreign_keys=ON")
+            for table,field in [
+                ("did","id"),("did_document_version","did"),("did_document_version","raw"),
+                ("did_verification_method","id"),("did_verification_method","data"),
+                ("did_document_to_verification_method","verification_method_id"),
+                ("key_reference","kid"),
+            ]:
+                db.execute(f"UPDATE {table} SET {field}=replace({field},?,?)",(old,root))
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        with a.run(workdir=work),b.run():
+            assert a.public("/.well-known/did.json")==expected
+            a.public("/iam/"+old.rsplit(":",1)[1]+"/did.json",status=404)
+            assert b.resolve(root)["document"]==expected
+            holder=b.create("holder")[1]["id"]
+            verify(b,"vc",issue(a,root,holder,"jwt_vc",False))
+            a.internal(BASE+"/subject/root-web","DELETE",status=204)
+            a.public("/.well-known/did.json",status=404)
+    print("PASS  root did:web hosting, resolution, signed credential and deactivation",host,"->",peer)
+
+def main():
+    root_document("go","rust")
+    root_document("rust","go")
+    interop(False)
+    if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
+        interop(True)
     node=Node("rust")
     with TemporaryDirectory() as workdir:
         with node.run("--crypto.storage=sql",workdir=workdir):
