@@ -99,6 +99,11 @@ impl Vcr {
             ));
         }
         self.vdr.local(holder).await?;
+        let terms = if distributed {
+            Some(self.contexts.registry_terms(&c.document, false).await?)
+        } else {
+            None
+        };
         let mut tx = self.db.begin().await?;
         c.persist(&mut tx).await?;
         // Registry-delivered authorization credentials are never selected for presentation.
@@ -106,13 +111,8 @@ impl Vcr {
             sqlx::query("INSERT INTO wallet_credential(credential_id,holder_did) VALUES($1,$2) ON CONFLICT DO NOTHING")
             .bind(&c.id).bind(holder).execute(&mut *tx).await?;
         }
-        if distributed {
-            sqlx::query(
-                "INSERT INTO nuts_registry(credential_id) VALUES($1) ON CONFLICT DO NOTHING",
-            )
-            .bind(&c.id)
-            .execute(&mut *tx)
-            .await?;
+        if let Some(terms) = terms {
+            terms.register(&mut tx, &c.id).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -196,32 +196,6 @@ impl Vcr {
         }
         Ok(credential)
     }
-    pub async fn search_registry(
-        &self,
-        query: &Value,
-        allow_untrusted: bool,
-    ) -> Result<Vec<Credential>> {
-        let empty = json!({});
-        let query = if query.is_null() { &empty } else { query };
-        if !query.is_object()
-            || (query != &empty && query.get("@context").is_none())
-            || query["credentialSubject"]
-                .as_array()
-                .is_some_and(|s| s.len() > 1)
-        {
-            return Err(Error::invalid("invalid JSON-LD query"));
-        }
-        self.contexts.validate_terms(query).await?;
-        let rows:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN nuts_registry r ON r.credential_id=c.id WHERE $1=1 OR EXISTS(SELECT 1 FROM nuts_trust t WHERE t.credential_type=c.type AND t.issuer=c.issuer AND t.trusted=1) ORDER BY c.id").bind(i32::from(allow_untrusted)).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
-        let mut result = Vec::new();
-        for row in rows {
-            let c = Credential::stored(&row)?;
-            if c.valid_at(now()) && matches_query(&c.document, query) && !self.revoked(&c).await? {
-                result.push(c)
-            }
-        }
-        Ok(result)
-    }
     pub async fn results(&self, credentials: Vec<Credential>) -> Result<Value> {
         let mut entries = Vec::with_capacity(credentials.len());
         for c in credentials {
@@ -233,23 +207,5 @@ impl Vcr {
             entries.push(item);
         }
         Ok(json!({"verifiableCredentials":entries}))
-    }
-}
-fn matches_query(value: &Value, query: &Value) -> bool {
-    if let Some(list) = query.as_array() {
-        return list.iter().all(|q| matches_query(value, q));
-    }
-    if let Some(list) = value.as_array() {
-        return list.iter().any(|v| matches_query(v, query));
-    }
-    match query {
-        Value::Object(o) => o
-            .iter()
-            .all(|(k, q)| k == "@context" || value.get(k).is_some_and(|v| matches_query(v, q))),
-        Value::String(s) => s.strip_suffix('*').map_or_else(
-            || value == query,
-            |prefix| value.as_str().is_some_and(|v| v.starts_with(prefix)),
-        ),
-        _ => value == query,
     }
 }

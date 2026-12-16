@@ -133,6 +133,37 @@ impl Contexts {
         let documents = self.documents(document).await?;
         check_terms(document, &documents, &[], 0)
     }
+    pub(crate) async fn registry_terms(
+        &self,
+        document: &Value,
+        query: bool,
+    ) -> Result<crate::registry::Terms> {
+        let docs = self.documents(document).await?;
+        let permit = self
+            .work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::internal())?;
+        let mut input = document.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = permit;
+            // Relative identifiers would otherwise turn "*" into a path
+            // under the context's @base, or be dropped during expansion.
+            let wildcard = query.then(|| format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+            if let Some(marker) = wildcard.as_deref() {
+                mask_wildcards(&mut input, marker);
+            }
+            let doc: RemoteDocument =
+                RemoteDocument::new(None, None, serde_json::from_value(input)?);
+            let loader = Offline(&docs, std::cell::Cell::new(0));
+            let expanded = futures::executor::block_on(doc.expand_using(&loader, strict_options()))
+                .map_err(|_| invalid())?;
+            crate::registry::Terms::expand(&expanded, wildcard.as_deref())
+        })
+        .await
+        .map_err(|_| invalid())?
+    }
     async fn digest(&self, doc: &Value, proof: &Value) -> Result<[u8; 64]> {
         let documents = self.documents(doc).await?;
         let permit = self
@@ -380,17 +411,28 @@ impl Loader for Offline<'_> {
         ))
     }
 }
-fn normalize(input: &Value, documents: &Documents) -> Result<String> {
-    let doc: RemoteDocument =
-        RemoteDocument::new(None, None, serde_json::from_value(input.clone())?);
-    let options = Options {
+fn mask_wildcards(data: &mut Value, marker: &str) {
+    match data {
+        Value::String(s) if s == "*" => *s = marker.to_string(),
+        Value::Object(map) => map.values_mut().for_each(|v| mask_wildcards(v, marker)),
+        Value::Array(list) => list.iter_mut().for_each(|v| mask_wildcards(v, marker)),
+        _ => {}
+    }
+}
+fn strict_options() -> Options {
+    Options {
         expansion_policy: expansion::Policy {
             invalid: expansion::Action::Reject,
             allow_undefined: false,
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+fn normalize(input: &Value, documents: &Documents) -> Result<String> {
+    let doc: RemoteDocument =
+        RemoteDocument::new(None, None, serde_json::from_value(input.clone())?);
+    let options = strict_options();
     let loader = Offline(documents, std::cell::Cell::new(0));
     // No I/O is possible here. Run expansion and URDNA2015 on the bounded
     // blocking pool so large proof graphs cannot stall Tokio's I/O threads.

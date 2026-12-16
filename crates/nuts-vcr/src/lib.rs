@@ -6,6 +6,7 @@ pub mod ld;
 pub mod openid4vci;
 pub mod pe;
 mod presentation;
+mod registry;
 mod repository;
 mod status;
 
@@ -32,7 +33,7 @@ pub struct Vcr {
 impl Vcr {
     pub async fn new(config: &Config, db: Store, vdr: Vdr, http: Outbound) -> Result<Self> {
         let contexts = ld::Contexts::load(config, http.clone()).await?;
-        Ok(Self {
+        let vcr = Self {
             issuance: Arc::new(openid4vci::Issuance::load(config, &vdr, &http).await?),
             db,
             vdr,
@@ -43,7 +44,9 @@ impl Vcr {
                 .max_capacity(512)
                 .time_to_live(std::time::Duration::from_secs(60))
                 .build(),
-        })
+        };
+        vcr.index_registry().await?;
+        Ok(vcr)
     }
 }
 fn id(did: &str) -> String {

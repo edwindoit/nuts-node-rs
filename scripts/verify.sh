@@ -39,5 +39,6 @@ if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
     if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-offer-driver" ]; then
         cargo build --locked -p nuts-node --example offer
         python3 scripts/issuance.py
+        python3 scripts/registry.py
     fi
 fi

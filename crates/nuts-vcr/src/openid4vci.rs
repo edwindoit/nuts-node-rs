@@ -289,6 +289,7 @@ impl Vcr {
     }
     pub async fn offer_credential(&self, credential_id: &str) -> Result<()> {
         let c = self.issued(credential_id).await?;
+        let terms = self.contexts.registry_terms(&c.document, false).await?;
         let wallet = self.vci_identifier(&c.subject, false).await?;
         let metadata = self.vci_get(&format!("{wallet}{WALLET}")).await?;
         let endpoint = field(&metadata, "credential_offer_endpoint")?;
@@ -307,10 +308,7 @@ impl Vcr {
             return Err(invalid());
         }
         let mut tx = self.db.begin().await?;
-        sqlx::query("INSERT INTO nuts_registry(credential_id) VALUES($1) ON CONFLICT DO NOTHING")
-            .bind(credential_id)
-            .execute(&mut *tx)
-            .await?;
+        terms.register(&mut tx, credential_id).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -2580,6 +2580,7 @@ dependencies = [
  "ssi-rdf",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
  "zeroize",
