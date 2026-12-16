@@ -30,7 +30,9 @@ impl Credential {
         lifetime(self.issued, self.expires, at).is_ok()
     }
     pub fn subject_data(&self) -> &Value {
-        &self.document["credentialSubject"]
+        values(&self.document["credentialSubject"])
+            .first()
+            .unwrap_or(&Value::Null)
     }
     /// Reconstruct an already verified database record. All fresh inputs
     /// go through verify_credential before reaching a wallet or policy.
@@ -39,7 +41,7 @@ impl Credential {
         let document = decode_document(&raw)?;
         Self::from_document(raw, document)
     }
-    fn from_document(raw: Value, document: Value) -> Result<Self> {
+    fn from_document(raw: Value, mut document: Value) -> Result<Self> {
         let id = field(&document, "id")?.to_owned();
         let issuer = field(&document, "issuer")?.to_owned();
         let cs = &document["credentialSubject"];
@@ -116,6 +118,41 @@ impl Credential {
                 .unwrap_or_default()
                 .to_owned()
         };
+        if raw.is_object()
+            && kind == "NutsAuthorizationCredential"
+            && document["credentialSubject"]["resources"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        {
+            // Empty sets produce no RDF. Keep the Go wire form in raw, but
+            // never use that property to satisfy a presence constraint.
+            document["credentialSubject"]
+                .as_object_mut()
+                .ok_or_else(Error::internal)?
+                .remove("resources");
+        }
+        // v6.2.23 pe.matchConstraint uses the decoded JWT struct (plural
+        // fields) but VC.MarshalJSON for linked data (singleton collapse).
+        // Normalize once so the compiled JSON paths can borrow this value.
+        for key in [
+            "@context",
+            "type",
+            "credentialSubject",
+            "credentialStatus",
+            "proof",
+        ] {
+            if let Some(value) = document.get_mut(key) {
+                if raw.is_string() || key == "@context" {
+                    if !value.is_array() {
+                        *value = Value::Array(vec![value.take()]);
+                    }
+                } else if let Value::Array(items) = value
+                    && items.len() == 1
+                {
+                    *value = items[0].take();
+                }
+            }
+        }
         Ok(Self {
             raw,
             proof_type,

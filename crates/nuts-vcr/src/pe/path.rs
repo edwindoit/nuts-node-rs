@@ -83,15 +83,7 @@ impl Path {
             };
             match head {
                 Step::Key(key) => walk(tail, value.get(key)?, f),
-                Step::Index(i) => walk(
-                    tail,
-                    if *i == 0 && !value.is_array() {
-                        value
-                    } else {
-                        value.get(*i)?
-                    },
-                    f,
-                ),
+                Step::Index(i) => walk(tail, value.get(*i)?, f),
                 Step::Any => match value {
                     Value::Array(a) => a.iter().find_map(|v| walk(tail, v, f)),
                     Value::Object(o) => o.values().find_map(|v| walk(tail, v, f)),
@@ -282,15 +274,21 @@ mod tests {
         let f=Field::parse(&json!({"path":["$.absent","$.credentialSubject[0]['a.b']"],"optional":true,"filter":{"type":"string","pattern":"^a-(\\d+)$"}})).unwrap();
         assert!(f.resolve(&json!({})).unwrap().value().is_null());
         assert!(
-            f.resolve(&json!({"credentialSubject":{"a.b":"incorrect"}}))
+            f.resolve(&json!({"credentialSubject":[{"a.b":"incorrect"}]}))
                 .is_none()
         );
         assert_eq!(
-            f.resolve(&json!({"credentialSubject":{"a.b":"a-195"}}))
+            f.resolve(&json!({"credentialSubject":[{"a.b":"a-195"}]}))
                 .unwrap()
                 .as_str(),
             Some("195")
         );
         assert!(Path::parse("$..unbounded").is_err());
+        assert!(
+            Path::parse("$.value[0]")
+                .unwrap()
+                .find(&json!({"value":"non-array"}))
+                .is_none()
+        );
     }
 }

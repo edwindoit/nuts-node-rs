@@ -37,3 +37,6 @@ futures.workspace = true
 serde_urlencoded.workspace = true
 percent-encoding.workspace = true
 zeroize.workspace = true
+[dev-dependencies]
+tempfile.workspace = true
+nuts-pki.workspace = true

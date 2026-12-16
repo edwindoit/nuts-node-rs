@@ -8,7 +8,7 @@ use descriptor::{Descriptor, Formats};
 use nuts_core::{Error, Result, field};
 use nuts_crypto::Compact;
 pub use path::Path;
-use requirements::Requirement;
+use requirements::{Order, Requirement};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
@@ -48,11 +48,47 @@ pub struct Selection {
     pub fields: BTreeMap<String, Value>,
     mapping: Vec<(usize, usize)>,
 }
+/// One untrusted policy may point many descriptors at the same large
+/// credential or claim. Charge traversed nodes before cloning any subtree.
+struct DisclosureBudget(usize);
+impl DisclosureBudget {
+    fn new() -> Self {
+        Self(2 * nuts_core::BODY_LIMIT)
+    }
+    fn charge(&mut self, n: usize) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(n)
+            .ok_or_else(|| Error::invalid("presentation disclosure exceeds limit"))?;
+        Ok(())
+    }
+    fn visit(&mut self, value: &Value) -> Result<()> {
+        self.charge(std::mem::size_of::<Value>())?;
+        match value {
+            Value::String(s) => self.charge(s.len()),
+            Value::Array(values) => values.iter().try_for_each(|v| self.visit(v)),
+            Value::Object(obj) => obj.iter().try_for_each(|(k, v)| {
+                self.charge(k.len() + std::mem::size_of::<String>())?;
+                self.visit(v)
+            }),
+            _ => Ok(()),
+        }
+    }
+}
 impl Selection {
     pub fn credentials(&self, source: &[Credential]) -> Result<Vec<Credential>> {
+        if self.indices.len() > 32 {
+            return Err(Error::invalid("too many credentials to disclose"));
+        }
+        let mut budget = DisclosureBudget::new();
         self.indices
             .iter()
-            .map(|&i| source.get(i).cloned().ok_or_else(invalid))
+            .map(|&i| {
+                let c = source.get(i).ok_or_else(invalid)?;
+                budget.visit(&c.raw)?;
+                budget.visit(&c.document)?;
+                Ok(c.clone())
+            })
             .collect()
     }
 }
@@ -120,11 +156,9 @@ impl Definition {
         })
     }
     pub fn required(&self) -> bool {
-        if self.requirements.is_empty() {
-            !self.descriptors.is_empty()
-        } else {
-            self.requirements.iter().any(Requirement::required)
-        }
+        // CredentialsRequired falls back to the presence of descriptors
+        // even for a pick group whose minimum is zero.
+        !self.descriptors.is_empty()
     }
     pub fn vp_format(&self) -> Result<&'static str> {
         if self.formats.allows_vp("jwt_vp", "ES256") {
@@ -135,7 +169,7 @@ impl Definition {
             Err(Error::invalid("no compatible VP format"))
         }
     }
-    fn matches_mask(&self, cs: &[Credential]) -> Result<([usize; 64], u64)> {
+    fn match_order(&self, cs: &[Credential]) -> Result<([usize; 64], Order)> {
         let mut candidates = [usize::MAX; 64];
         let mut available = 0u64;
         for (i, d) in self.descriptors.iter().enumerate() {
@@ -149,41 +183,56 @@ impl Definition {
                 return Err(unsatisfied());
             }
         }
-        let mut selected = if self.requirements.is_empty() {
-            available
+        let mut selected = Order::new();
+        if self.requirements.is_empty() {
+            for i in 0..self.descriptors.len() {
+                selected.insert(i);
+            }
         } else {
-            0
-        };
-        for r in &self.requirements {
-            selected |= r.select(available).ok_or_else(unsatisfied)?
+            for r in &self.requirements {
+                selected.extend(&r.select(available).ok_or_else(unsatisfied)?);
+            }
         }
         Ok((candidates, selected))
     }
     pub fn matches(&self, cs: &[Credential]) -> bool {
-        self.matches_mask(cs).is_ok()
+        self.match_order(cs).is_ok()
     }
     pub fn select(&self, cs: &[Credential]) -> Result<Selection> {
-        let (candidates, mask) = self.matches_mask(cs)?;
+        let (candidates, order) = self.match_order(cs)?;
         let mut out = Selection {
-            indices: Vec::with_capacity(mask.count_ones() as usize),
+            indices: Vec::with_capacity(order.entries().len()),
             fields: BTreeMap::new(),
-            mapping: Vec::new(),
+            mapping: Vec::with_capacity(order.entries().len()),
         };
-        for (i, d) in self.descriptors.iter().enumerate() {
-            if mask & (1 << i) == 0 {
-                continue;
-            }
+        let mut budget = DisclosureBudget::new();
+        for &descriptor in order.entries() {
+            let mut i = descriptor as usize;
             let idx = candidates[i];
-            let slot = if let Some(slot) = out.indices.iter().position(|&n| n == idx) {
-                slot
-            } else {
-                out.indices.push(idx);
-                out.indices.len() - 1
-            };
-            out.mapping.push((i, slot));
+            // Basic matching emits a slot for each descriptor. A group
+            // match instead deduplicates selected credentials and associates
+            // each with the first matching descriptor in the definition.
+            if !self.requirements.is_empty() {
+                if out.indices.contains(&idx) {
+                    continue;
+                }
+                i = candidates
+                    .iter()
+                    .position(|&n| n == idx)
+                    .ok_or_else(invalid)?;
+            }
+            let d = &self.descriptors[i];
+            out.mapping.push((i, out.indices.len()));
+            out.indices.push(idx);
             for f in &d.fields {
                 if let Some(id) = &f.id {
                     let val = f.resolve(&cs[idx].document).ok_or_else(unsatisfied)?;
+                    budget.charge(id.len())?;
+                    match &val {
+                        path::Found::Value(value) => budget.visit(value)?,
+                        path::Found::Capture(s) => budget.charge(s.len())?,
+                        path::Found::Absent => (),
+                    }
                     out.fields.insert(id.clone(), val.value());
                 }
             }
@@ -362,9 +411,34 @@ mod tests {
         assert!(!unknown.allows_vp("jwt_vp", "ES256"));
     }
     #[test]
+    fn empty_authorization_resources_are_not_signed_claims() {
+        let c=Credential::stored(&json!({"@context":[ld::VC,ld::NUTS],"type":["VerifiableCredential","NutsAuthorizationCredential"],"id":"did:web:nuts.nl#vc",
+            "issuer":"did:web:nuts.nl","issuanceDate":"2024-01-01T00:00:00Z",
+            "credentialSubject":{"id":"did:web:nuts.nl","purposeOfUse":"example","resources":[]}}).to_string()).unwrap();
+        assert_eq!(c.raw["credentialSubject"]["resources"], json!([]));
+        assert!(c.subject_data().get("resources").is_none());
+        let d=Definition::parse(&json!({"id":"example","input_descriptors":[{"id":"d","constraints":{"fields":[{"path":["$.credentialSubject.resources"]}]}}]})).unwrap();
+        assert!(!d.matches(&[c]));
+    }
+    #[test]
+    fn repeated_projections_are_bounded_before_cloning() {
+        let mut c = credential();
+        c.document["data"] = "x".repeat(nuts_core::BODY_LIMIT / 2).into();
+        let fields: Vec<_> = (0..5)
+            .map(|i| json!({"id":i.to_string(),"path":["$.data"]}))
+            .collect();
+        let def = Definition::parse(
+            &json!({"id":"many","input_descriptors":[{"id":"d","constraints":{"fields":fields}}]}),
+        )
+        .unwrap();
+        let cs = [c];
+        assert!(def.matches(&cs));
+        assert!(def.select(&cs).is_err());
+    }
+    #[test]
     fn nested_and_mappings() {
         let mut v = json!({"id":"example","input_descriptors":[
-            {"id":"a","group":["org"],"constraints":{"fields":[{"id":"city","path":["$.credentialSubject[0].organization.city"],"filter":{"type":"string","const":"IJbergen"}}]}},
+            {"id":"a","group":["org"],"constraints":{"fields":[{"id":"city","path":["$.credentialSubject.organization.city"],"filter":{"type":"string","const":"IJbergen"}}]}},
             {"id":"b","group":["absent"],"constraints":{"fields":[{"path":["$.absent"]}]}}],
             "submission_requirements":[{"rule":"pick","count":1,"from_nested":[{"rule":"all","from":"absent"},{"rule":"all","from":"org"}]}]});
         let def = Definition::parse(&v).unwrap();

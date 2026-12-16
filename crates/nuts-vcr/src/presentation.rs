@@ -5,7 +5,7 @@ use crate::{
 use nuts_core::{Error, Result, now, parse_time, secret_eq, values};
 use nuts_crypto::Compact;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub struct Presentation {
@@ -254,7 +254,7 @@ impl Vcr {
     }
     pub async fn verify_presentation(&self, raw: &Value, at: i64) -> Result<Presentation> {
         let mut p = self.authenticate_presentation(raw, at).await?;
-        let mut seen = HashSet::new();
+        let mut seen = HashMap::new();
         for v in values(&p.document["verifiableCredential"]) {
             let c = if v.is_object() && v.get("proof").is_none() && p.document["holder"] == p.holder
             {
@@ -272,8 +272,13 @@ impl Vcr {
             if c.subject != p.holder {
                 return Err(wrong_holder());
             }
-            if !seen.insert(c.id.clone()) {
-                return Err(Error::invalid("duplicate credential in presentation"));
+            // Basic PEX can require one copy of the same credential per
+            // descriptor. Each is verified above. An ID must never resolve
+            // to two different pieces of evidence.
+            if let Some(prev) = seen.insert(c.id.clone(), p.credentials.len())
+                && p.credentials[prev].raw != c.raw
+            {
+                return Err(Error::invalid("conflicting credential in presentation"));
             }
             p.credentials.push(c);
         }

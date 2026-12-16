@@ -24,6 +24,12 @@ def mapping():
         return json.loads((SOURCE/suite/"node-A/presentationexchangemapping.json").read_text())["test"]
     policies={"test":read("rfc021"),"web":read("openid4vp"),"jwt":read("openid4vp")}
     policies["jwt"]["organization"]["format"]={"jwt_vp":{"alg":["ES256"]},"ldp_vc":{"proof_type":["JsonWebSignature2020"]}}
+    policies["repeat"]=deepcopy(policies["jwt"])
+    descriptors=policies["repeat"]["organization"]["input_descriptors"]
+    descriptors.append(deepcopy(descriptors[0]))
+    descriptors[1]["id"]="same_credential"
+    for i,d in enumerate(descriptors):
+        d["constraints"]["fields"][2]["id"]="city"+str(i)
     policies["two"]=read("openid4vp")
     policies["two"]["user"]={"id":"user-employee","format":{"jwt_vp":{"alg":["ES256"]},"jwt_vc":{"alg":["ES256"]}},
                               "input_descriptors":[policies["test"]["organization"]["input_descriptors"][1]]}
@@ -105,7 +111,7 @@ def interop(server,client,postgres=False):
             assert a.public("/oauth2/"+subject+"/oauth-client")["client_id_scheme"]=="entity_id"
             entity=claims(a.public("/.well-known/openid-configuration/oauth2/"+subject))
             assert entity["iss"]==entity["sub"]==issuer and entity["metadata"]["openid_provider"]==meta
-            for scope in ["test","web","jwt"]:
+            for scope in ["test","web","jwt","repeat"]:
                 req={"authorization_server":issuer,"scope":scope}
                 if scope=="test":
                     req["credentials"]=[EMP]
@@ -121,9 +127,11 @@ def interop(server,client,postgres=False):
                 assert "vps" not in standard
                 if scope=="test":
                     assert (standard["employee_name"],standard["employee_role"],standard["employee_identifier"])==("John Doe","Janitor","123456")
+                if scope=="repeat":
+                    assert standard["city0"]==standard["city1"]
                 ext=introspect(a,token,True)
                 assert ext["presentation_definitions"]==mapping()[scope]
-                assert len(ext["vps"])==1 and isinstance(ext["vps"][0],str)==(scope=="jwt")
+                assert len(ext["vps"])==1 and isinstance(ext["vps"][0],str)==(scope in ("jwt","repeat"))
                 if server=="rust":
                     negative(a,subject,issuer,url,ext)
                 check_proof(a,b,res,standard["cnf"]["jkt"])

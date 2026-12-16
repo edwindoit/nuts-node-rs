@@ -62,6 +62,10 @@ def exchange(a,b,issuer,holder,name,fmt):
     status=doc["credentialStatus"][0] if jwt else doc["credentialStatus"]
     verify(b,"vc",vc)
     verify(b,"vc",modify(vc,"vc"),False)
+    if b.kind=="rust" and not jwt:
+        forged=copy.deepcopy(vc)
+        forged["credentialSubject"]["https://example.org/role"]=[]
+        verify(b,"vc",forged,False)
     load(b,name,vc)
     load(b,name,vc)
     path=B+"/holder/"+name+"/vc"

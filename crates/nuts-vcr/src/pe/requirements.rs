@@ -2,6 +2,36 @@ use super::{Descriptor, invalid, only};
 use nuts_core::{Result, field};
 use serde_json::Value;
 
+/// Descriptor order is observable in the VP and descriptor_map. A bitset
+/// tracks membership while this stack buffer preserves first occurrence.
+pub(super) struct Order {
+    mask: u64,
+    order: [u8; 64],
+}
+impl Order {
+    pub fn new() -> Self {
+        Self {
+            mask: 0,
+            order: [0; 64],
+        }
+    }
+    pub fn entries(&self) -> &[u8] {
+        &self.order[..self.mask.count_ones() as usize]
+    }
+    pub fn insert(&mut self, i: usize) {
+        let bit = 1u64 << i;
+        if self.mask & bit == 0 {
+            self.order[self.mask.count_ones() as usize] = i as u8;
+            self.mask |= bit;
+        }
+    }
+    pub fn extend(&mut self, selection: &Order) {
+        for &i in selection.entries() {
+            self.insert(i as usize)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Requirement {
     group: Group,
@@ -80,30 +110,33 @@ impl Requirement {
         }
         Ok(Self { group, min, max })
     }
-    pub fn required(&self) -> bool {
-        self.min > 0
-    }
-    /// Each satisfying branch returns a bitset of descriptors. A nested
-    /// branch counts once irrespective of the number of credentials in it.
-    pub fn select(&self, available: u64) -> Option<u64> {
-        let mut selected = 0;
+    /// Nested branches count once, irrespective of how many credentials
+    /// they contribute. The tag processes branches in declaration order.
+    pub fn select(&self, available: u64) -> Option<Order> {
+        let mut selected = Order::new();
         let mut count = 0;
-        let mut combine = |mask: u64| {
-            if count < self.max && mask != 0 {
-                count += 1;
-                selected |= mask
-            }
-        };
         match &self.group {
             Group::Members(ids) => {
-                for i in ids {
-                    combine(available & (1 << i))
+                for &i in ids {
+                    if count == self.max {
+                        break;
+                    }
+                    if available & (1u64 << i) != 0 {
+                        count += 1;
+                        selected.insert(i);
+                    }
                 }
             }
             Group::Nested(children) => {
                 for child in children {
-                    if let Some(mask) = child.select(available) {
-                        combine(mask)
+                    if count == self.max {
+                        break;
+                    }
+                    if let Some(selection) = child.select(available)
+                        && !selection.entries().is_empty()
+                    {
+                        count += 1;
+                        selected.extend(&selection)
                     }
                 }
             }

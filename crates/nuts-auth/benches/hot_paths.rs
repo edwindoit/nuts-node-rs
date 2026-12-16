@@ -72,8 +72,8 @@ async fn setup() -> Fixture {
         "format":{"jwt_vp":{"alg":["ES256"]},"jwt_vc":{"alg":["ES256"]}},
         "input_descriptors":[{"id":"clinic","constraints":{"fields":[
             {"path":["$.type"],"filter":{"type":"string","const":"NutsOrganizationCredential"}},
-            {"id":"city","path":["$.credentialSubject.organization.city"],"filter":{"type":"string","const":"Delft"}},
-            {"id":"name","path":["$.credentialSubject.organization.name"],"filter":{"type":"string","pattern":"^Clinic [A-Z]$"}}]}}]});
+            {"id":"city","path":["$.credentialSubject[0].organization.city"],"filter":{"type":"string","const":"Delft"}},
+            {"id":"name","path":["$.credentialSubject[0].organization.name"],"filter":{"type":"string","pattern":"^Clinic [A-Z]$"}}]}}]});
     let config_file = dir.path().join("policy.json");
     tokio::fs::write(
         &config_file,

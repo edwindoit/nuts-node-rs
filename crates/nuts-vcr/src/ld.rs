@@ -374,6 +374,15 @@ fn check_terms<'a>(
         if def.is_some_and(|v| v["@type"] == "@json") {
             continue;
         }
+        // An empty set emits no RDF statement. It must not satisfy a
+        // JSONPath presence check if added after the signature was made.
+        // The pinned authorization profile sends resources: [] for a
+        // purpose with no resource grants. It is omitted from policy data.
+        if value.as_array().is_some_and(Vec::is_empty)
+            && !(key == "resources" && def.is_some_and(|v| v["@id"] == "nuts:resources"))
+        {
+            return Err(invalid());
+        }
         let mut nested = child_contexts.clone();
         if let Some(sub) = def.and_then(|v| v.get("@context")) {
             nested.extend(values(sub))
@@ -523,6 +532,12 @@ mod tests {
                 "_:c14n0 <http://schema.org/legalname> \"Caresoft\" .\n"
             )
         );
+        doc["credentialSubject"]["https://example.org/role"] = json!([]);
+        assert!(check_terms(&doc, &d, &[], 0).is_err());
+        doc["credentialSubject"]
+            .as_object_mut()
+            .unwrap()
+            .remove("https://example.org/role");
         doc["credentialSubject"]["organization"]["unsigned"] = true.into();
         assert!(check_terms(&doc, &d, &[], 0).is_err());
     }

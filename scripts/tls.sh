@@ -20,6 +20,7 @@ go list -overlay "$out/overlay.json" -f '{{.GoFiles}}' | grep -q interop_ca.go
 pkg=github.com/nuts-foundation/nuts-node/v6/core
 go build -overlay "$out/overlay.json" -mod=readonly -ldflags="-w -s -X '$pkg.GitCommit=$commit' -X '$pkg.GitBranch=v6.2.23' -X '$pkg.GitVersion=v6.2.23'" -o "$out/nuts-local-ca" .
 go build -mod=readonly -o "$out/nuts-offer-driver" "$here/oracle-ca/init.go" "$here/oracle-ca/issuer.go"
+go build -mod=readonly -o "$out/pex" "$here/oracle-ca/pex.go"
 go build -mod=readonly -o "$out/check-proof" "$here/oracle-ca/proof.go"
 go build -mod=readonly -o "$out/collector" "$here/oracle-ca/collector.go"
 go build -mod=readonly -o "$out/x509-vc" "$here/oracle-ca/x509.go"
