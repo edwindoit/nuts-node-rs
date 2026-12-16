@@ -156,17 +156,45 @@ def interop(server,client,postgres=False):
     print("PASS  RFC021",b.kind,"->",a.kind,"PostgreSQL" if postgres else "SQLite", "JWT, LD, employee, Bearer, DPoP, introspection")
 
 def external():
+    from urllib.parse import parse_qs,urlsplit
+    requests=[]
+    allowed=json.dumps(mapping()["web"]).encode()
     class Remote(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
         def do_GET(self):
-            if self.path!="/policy?scope=web":
-                self.send_error(404)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
+            path=urlsplit(self.path)
+            params=parse_qs(path.query,keep_blank_values=True)
+            scope=params.get("scope",[""])[0]
+            requests.append((path.path,params,self.headers))
+            status,mime,payload=200,"application/json; charset=utf-8",allowed
+            if scope in ("web","x &scope=forged","ambiguous"):
+                pass
+            elif scope=="changed" and sum(p["scope"]==[scope] for _,p,_ in requests)==1:
+                pass
+            elif scope in ("changed","absent"):
+                status=404
+            elif scope=="double":
+                payload=b'{"organization":null,'+allowed[1:]
+            elif scope=="invalid":
+                payload=b'{"organization":{"id":"a","input_descriptors":[{}]}}'
+            elif scope=="wrong-type":
+                mime="text/html"
+            elif scope=="wrong-status":
+                status=202
+            elif scope=="redirect":
+                status=302
+            else:
+                status=503
+            self.send_response(status)
+            if status==302:
+                self.send_header("Location","/policy?scope=web")
+            self.send_header("Content-Type",mime)
+            if scope=="ambiguous":
+                self.send_header("Content-Type","text/html")
+            self.send_header("Content-Length",str(len(payload)))
             self.end_headers()
-            self.wfile.write(json.dumps(mapping()["web"]).encode())
+            self.wfile.write(payload)
     with ThreadingHTTPServer(("127.0.0.1",0),Remote) as srv:
         thread=threading.Thread(target=srv.serve_forever,daemon=True)
         thread.start()
@@ -176,13 +204,31 @@ def external():
                 a.create("as")
                 organization(b,"app")
                 req={"authorization_server":a.identity+"/oauth2/as","scope":"web"}
-                res=b.internal(A+"app/request-service-access-token","POST",req)
+                service=A+"app/request-service-access-token"
+                res=b.internal(service,"POST",req)
                 assert introspect(a,res["access_token"])["active"]
-                a.public("/oauth2/as/presentation_definition?scope=absent",status=400)
+                path="/oauth2/as/presentation_definition?"
+                for scope in ("double","invalid","wrong-type","wrong-status","ambiguous","redirect","down"):
+                    result=a.public(path+urlencode({"scope":scope}),status=500)
+                    assert result["error"]=="server_error" and "input_descriptors" not in str(result)
+                assert a.public(path+"scope=absent",status=400)["error"]=="invalid_scope"
+                scope="x &scope=forged"
+                assert a.public(path+urlencode({"scope":scope}))==mapping()["web"]["organization"]
+                assert requests[-1][1]=={"scope":[scope]}
+                # Lookup succeeds, then the policy is removed before the
+                # client posts its presentation. No stale mapping can grant access.
+                denied=b.internal(service,"POST",req|{"scope":"changed"},status=502)
+                assert "access_token" not in denied
+                assert [params["scope"][0] for _,params,_ in requests]==[
+                    "web","web","double","invalid","wrong-type","wrong-status","ambiguous","redirect",
+                    "down","absent",scope,"changed","changed"]
+                for route,params,headers in requests:
+                    assert route=="/policy" and list(params)==["scope"]
+                    assert not {"authorization","cookie","dpop","content-length"} & {k.lower() for k in headers}
         finally:
             srv.shutdown()
             thread.join()
-    print("PASS  external policy client")
+    print("PASS  external policy client, invalid responses, live withdrawal, scope and credential isolation")
 
 if __name__=="__main__":
     for pair in [("go","rust"),("rust","go"),("rust","rust")]:

@@ -110,6 +110,9 @@ impl Policies {
         Ok(Self::Local(policies))
     }
     pub async fn resolve(&self, http: &Outbound, scope: &str) -> OAuthResult<Arc<Policy>> {
+        if scope.is_empty() || scope.len() > 4096 || scope.chars().any(char::is_control) {
+            return Err(missing());
+        }
         match self {
             Self::Local(policies) => policies.get(scope).cloned().ok_or_else(missing),
             Self::Remote(endpoint) => {
@@ -120,7 +123,19 @@ impl Policies {
                 if reply.status == StatusCode::NOT_FOUND {
                     return Err(missing());
                 }
-                let policy = strict_json(&reply.success()?.body)
+                // A response containing valid JSON is not by itself a
+                // policy decision. Reject redirects, partial responses and
+                // ambiguous media types before parsing any definitions.
+                let mut types = reply.headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+                let json = types
+                    .next()
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(';').next())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"));
+                if reply.status != StatusCode::OK || !json || types.next().is_some() {
+                    return Err(OAuth::server());
+                }
+                let policy = strict_json(&reply.body)
                     .and_then(Policy::parse)
                     .map_err(|_| OAuth::server())?;
                 Ok(Arc::new(policy))
