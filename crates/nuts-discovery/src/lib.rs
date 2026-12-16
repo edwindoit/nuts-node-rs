@@ -33,6 +33,7 @@ struct Inner {
     http: Outbound,
     verify_slots: Semaphore,
     sync_slots: Semaphore,
+    publish_slots: Semaphore,
 }
 struct Service {
     id: String,
@@ -43,7 +44,6 @@ struct Service {
     definition: pe::Definition,
     served: bool,
     polling: Mutex<()>,
-    publishing: Mutex<()>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,7 +98,6 @@ impl Service {
             definition,
             served: false,
             polling: Mutex::new(()),
-            publishing: Mutex::new(()),
         })
     }
     fn accepts(&self, did: &str) -> bool {
@@ -208,6 +207,7 @@ impl Discovery {
             http,
             verify_slots: Semaphore::new(16),
             sync_slots: Semaphore::new(4),
+            publish_slots: Semaphore::new(8),
         })))
     }
     fn service(&self, id: &str) -> Result<&Service> {

@@ -126,6 +126,40 @@ impl Discovery {
         options["expires"] = timestamp(now() + lifetime)?.into();
         self.0.vcr.present(did, &selected, &options).await
     }
+    /// Serialize side effects per service and subject across replicas. Never
+    /// keep a connection or SQL transaction open during a remote request.
+    /// The random owner marker prevents a late release of someone else's lease.
+    async fn publish_exclusive(
+        &self,
+        s: &Service,
+        subject: &str,
+        scheduled: bool,
+        work: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        const LEASE: &str = "discovery.publisher";
+        let key = format!("{}:{}:{subject}", s.id.len(), s.id);
+        let owner = random_token();
+        let db = &self.0.db;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut delay = Duration::from_millis(20);
+        while !db.claim(LEASE, &key, &owner, now() + 45).await? {
+            if scheduled {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::conflict("discovery update in progress"));
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(200));
+        }
+        let result = tokio::time::timeout(Duration::from_secs(30), work)
+            .await
+            .unwrap_or_else(|_| Err(failed()));
+        if !db.transition(LEASE, &key, &owner, None).await? {
+            return Err(failed());
+        }
+        result
+    }
     async fn activate_locked(
         &self,
         s: &Service,
@@ -170,13 +204,21 @@ impl Discovery {
         mut params: Value,
     ) -> Result<()> {
         let did = self.0.vcr.vdr.subject_did(subject).await?;
-        let _publish = s.publishing.lock().await;
         params
             .as_object_mut()
             .ok_or_else(|| Error::invalid("invalid registration parameters"))?
             .entry("authServerURL")
             .or_insert_with(|| format!("{}/oauth2/{subject}", self.0.base).into());
-        self.activate_locked(s, subject, &did, params).await?;
+        if serde_json::to_vec(&params)?.len() > MAX_VP {
+            return Err(Error::invalid("discovery parameters too large"));
+        }
+        self.publish_exclusive(
+            s,
+            subject,
+            false,
+            self.activate_locked(s, subject, &did, params),
+        )
+        .await?;
         if self.sync(s).await.is_err() {
             tracing::warn!("registered, local discovery sync requires retry")
         }
@@ -193,8 +235,11 @@ impl Discovery {
         Ok(())
     }
     pub(super) async fn deactivate(&self, s: &Service, subject: &str) -> Result<()> {
+        self.publish_exclusive(s, subject, false, self.deactivate_locked(s, subject))
+            .await
+    }
+    async fn deactivate_locked(&self, s: &Service, subject: &str) -> Result<()> {
         let did = self.0.vcr.vdr.subject_did(subject).await?;
-        let _publish = s.publishing.lock().await;
         self.forget(s, subject).await?;
         if !s.accepts(&did) {
             return Err(failed());
@@ -214,43 +259,72 @@ impl Discovery {
         }
         Ok(())
     }
+    async fn refresh_one(&self, s: &Service, subject: &str) -> Result<()> {
+        // The due list is a snapshot. A peer can refresh or remove its row
+        // before we take the lease. Re-read under the lease to avoid replay.
+        let params: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(parameters,'{}') FROM discovery_presentation_refresh
+            WHERE service_id=$1 AND subject_id=$2 AND next_refresh<=$3",
+        )
+        .bind(&s.id)
+        .bind(subject)
+        .bind(now())
+        .fetch_optional(self.0.db.pool())
+        .await?;
+        let Some(params) = params else { return Ok(()) };
+        let did = match self.0.vcr.vdr.subject_did(subject).await {
+            Ok(did) if s.accepts(&did) => did,
+            Ok(_)
+            | Err(Error {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }) => {
+                return self.forget(s, subject).await;
+            }
+            Err(e) => return Err(e),
+        };
+        let parameters = serde_json::from_str(&params)?;
+        if self
+            .activate_locked(s, subject, &did, parameters)
+            .await
+            .is_err()
+        {
+            let mut tx = self.0.db.begin().await?;
+            sqlx::query("INSERT INTO discovery_presentation_error(service_id,subject_id,error,last_occurrence)
+                VALUES($1,$2,$3,$4) ON CONFLICT(service_id,subject_id) DO UPDATE SET error=excluded.error,last_occurrence=excluded.last_occurrence")
+                .bind(&s.id).bind(subject).bind("failed to refresh Verifiable Presentation").bind(now()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE discovery_presentation_refresh SET next_refresh=$1 WHERE service_id=$2 AND subject_id=$3")
+                .bind(now()+1).bind(&s.id).bind(subject).execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
     async fn refresh(&self, s: &Service) -> Result<()> {
-        let _publish = s.publishing.lock().await;
-        let due: Vec<(String, String)> = sqlx::query_as(
-            "SELECT subject_id,COALESCE(parameters,'{}') FROM discovery_presentation_refresh
+        let due: Vec<String> = sqlx::query_scalar(
+            "SELECT subject_id FROM discovery_presentation_refresh
             WHERE service_id=$1 AND next_refresh<=$2 ORDER BY next_refresh,subject_id LIMIT 256",
         )
         .bind(&s.id)
         .bind(now())
         .fetch_all(self.0.db.pool())
         .await?;
-        for (subject, params) in due {
-            let did = match self.0.vcr.vdr.subject_did(&subject).await {
-                Ok(did) if s.accepts(&did) => did,
-                Ok(_)
-                | Err(Error {
-                    status: StatusCode::NOT_FOUND,
-                    ..
-                }) => {
-                    self.forget(s, &subject).await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let parameters = serde_json::from_str(&params)?;
-            if self
-                .activate_locked(s, &subject, &did, parameters)
-                .await
-                .is_err()
-            {
-                sqlx::query("INSERT INTO discovery_presentation_error(service_id,subject_id,error,last_occurrence)
-                    VALUES($1,$2,$3,$4) ON CONFLICT(service_id,subject_id) DO UPDATE SET error=excluded.error,last_occurrence=excluded.last_occurrence")
-                    .bind(&s.id).bind(&subject).bind("failed to refresh Verifiable Presentation").bind(now()).execute(self.0.db.pool()).await?;
-                sqlx::query("UPDATE discovery_presentation_refresh SET next_refresh=$1 WHERE service_id=$2 AND subject_id=$3")
-                    .bind(now()+1).bind(&s.id).bind(&subject).execute(self.0.db.pool()).await?;
-            }
-        }
-        Ok(())
+        // Drain all started work so one error cannot strand a peer's lease.
+        stream::iter(due)
+            .map(|subject| async move {
+                let _slot = self
+                    .0
+                    .publish_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::internal())?;
+                self.publish_exclusive(s, &subject, true, self.refresh_one(s, &subject))
+                    .await
+            })
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect()
     }
     async fn validate_record(
         &self,

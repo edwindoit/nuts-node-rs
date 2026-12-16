@@ -165,6 +165,85 @@ def isolation():
             thread.join()
     print("PASS  independent polling and confirmed revocation pruning with a stalled discovery peer")
 
+def replicated_renewal(postgres):
+    """Two clients share a database and the same public subject namespace."""
+    from concurrent.futures import ThreadPoolExecutor
+    from postgres import database
+    from subprocess import run
+    a,b,c=Node("rust"),Node("rust"),Node("rust")
+    started,duplicate,release=threading.Event(),threading.Event(),threading.Event()
+    updates=[]
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+        def relay(self,body=None):
+            code,_,data=a.public(self.path,self.command,body,{"Content-Type":"application/json"},raw=True,status=None)
+            self.send_response(code)
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            self.relay()
+        def do_POST(self):
+            raw=self.rfile.read(int(self.headers["Content-Length"]))
+            vp=claims(json.loads(raw))
+            if vp["sub"]==first and "retract_jti" not in vp:
+                updates.append(vp["jti"])
+                if len(updates)==2:
+                    started.set()
+                    release.wait(10)
+                elif len(updates)>2:
+                    duplicate.set()
+            self.relay(raw)
+    with tls_nodes(a,b,c),ThreadingHTTPServer(("127.0.0.1",0),Gateway) as server, \
+            tempfile.TemporaryDirectory() as work,(database() if postgres else nullcontext()) as dsn:
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        c.identity=b.identity
+        flags=["--datadir="+work,"--crypto.storage=sql","--discovery.client.refreshinterval=100ms"]
+        if dsn:
+            flags+=["--storage.sql.connection="+dsn]
+        def configure(directory):
+            target=directory/"config/discovery/definition.json"
+            target.parent.mkdir(parents=True,exist_ok=True)
+            spec=json.loads(DEFINITION.read_text())
+            spec["endpoint"]=f"http://localhost:{server.server_port}"+P
+            target.write_text(json.dumps(spec))
+        try:
+            with a.run("--discovery.server.ids="+S,prepare=service(a)),b.run(*flags,prepare=configure),c.run(*flags,prepare=configure),ThreadPoolExecutor(2) as pool:
+                one,first=organization(b,"one")
+                two,second=organization(c,"two")
+                b.internal(Q+"/"+one,"POST")
+                assert len(updates)==1
+                command="UPDATE discovery_presentation_refresh SET next_refresh=0"
+                if dsn:
+                    run([Path(os.environ["NUTS_TEST_PG_TOOLS"])/"psql","-X","-q",dsn,"-c",command],check=True)
+                else:
+                    with sqlite3.connect(Path(work)/"sqlite.db") as db:
+                        db.execute(command)
+                assert started.wait(3)
+                # The same subject must wait for renewal to finish. A second
+                # subject can register immediately on either replica.
+                try:
+                    other=pool.submit(c.internal,Q+"/"+two,"POST")
+                    other.result(timeout=3)
+                    deleting=pool.submit(b.internal,Q+"/"+one,"DELETE")
+                    assert not duplicate.wait(.4)
+                    assert not deleting.done()
+                finally:
+                    release.set()
+                deleting.result(timeout=5)
+                wait_for(lambda:len(b.internal(Q))==1)
+                assert [v["credential_subject_id"] for v in a.internal(Q)]==[second]
+                assert not b.internal(Q+"/"+one)["activated"]
+                assert c.internal(Q+"/"+two)["activated"]
+                assert len(updates)==2 and a.public(P)["timestamp"]==4
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+    print("PASS  two clients, single renewal, concurrent registration and serialized retraction", "PostgreSQL" if postgres else "SQLite")
+
 def refresh():
     a,b=Node("rust"),Node("rust")
     with tls_nodes(a,b),a.run("--discovery.server.ids="+S,prepare=service(a,6)),b.run("--discovery.client.refreshinterval=150ms",prepare=service(a,6)):
@@ -181,6 +260,8 @@ if __name__=="__main__":
         interop(*pair)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
         interop("rust","go",postgres=True)
+        replicated_renewal(True)
     rollover()
     refresh()
     isolation()
+    replicated_renewal(False)
