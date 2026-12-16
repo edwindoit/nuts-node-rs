@@ -59,7 +59,37 @@ def filters(a,b,vc):
     return [(v,True,200) for v in match]+[(v,False,200) for v in miss]+[(v,False,400) for v in bad]
 
 
+def trust_types(a,b):
+    # The pinned Untrusted method reads every registry issuer. This type
+    # has no credentials, but does have its own trust list.
+    kind="OtherCredential"
+    path=B+"/verifier/"+kind+"/"
+    trust=B+"/verifier/trust"
+    def change(did, op="POST"):
+        b.internal(trust,op,{"issuer":did,"credentialType":kind},status=204)
+    assert b.internal(path+"untrusted")==[a.did]
+    ordered=["did:web:z.example.org","did:web:b.example.org",a.did]
+    for did in ordered+[ordered[0]]:
+        change(did)
+    assert b.internal(path+"trusted")==ordered
+    assert b.internal(path+"untrusted")==[]
+    change(ordered[0],"DELETE")
+    change(ordered[0])
+    assert b.internal(path+"trusted")==ordered[1:]+ordered[:1]
+    for did in ordered:
+        change(did,"DELETE")
+    assert b.internal(path+"untrusted")==[a.did]
+    bad={"issuer":a.did,"credentialType":"kind%G0"}
+    b.internal(trust,"POST",bad,status=400)
+    if b.kind=="rust":
+        for did in ("did:bad","did:web:bad%G0","did:foo:bar#key","issuer"):
+            b.internal(trust,"POST",{"issuer":did,"credentialType":kind},status=400)
+        b.internal(B+"/verifier/kind%25G0/trusted",status=400)
+    assert b.internal(path+"trusted")==[]
+
+
 def contract(a,b,vc):
+    trust_types(a,b)
     def search(query,untrusted=False,status=200):
         result=b.internal(B+"/search","POST",
                           {"query":query,"searchOptions":{"allowUntrustedIssuer":untrusted}},status=status)
@@ -117,7 +147,7 @@ def exercise(issuer,holder,postgres=False):
             with b.run(*b.storage_args,workdir=b.workspace):
                 contract(a,b,vc)
     print("PASS  registry",issuer,"->",holder,"PostgreSQL" if postgres else "SQLite",
-          count,"JSON-LD queries with both trust choices")
+          count,"JSON-LD queries, cross-type trust, ordering and repeat grants")
 
 
 def pages():

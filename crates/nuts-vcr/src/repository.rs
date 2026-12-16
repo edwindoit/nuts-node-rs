@@ -1,5 +1,5 @@
 use crate::{Credential, Vcr, parse_raw, raw_string};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use nuts_core::{Error, Result, now, timestamp};
 use nuts_storage::Tx;
 use serde_json::{Value, json};
@@ -105,17 +105,66 @@ impl Credential {
         Ok(())
     }
 }
-async fn trust(tx: &mut Tx, kind: &str, issuer: &str, enabled: bool) -> Result<()> {
+fn check_type(kind: &str) -> Result<()> {
     if kind.is_empty()
         || kind.len() > 255
-        || !issuer.starts_with("did:")
-        || issuer.len() > 8192
-        || issuer.contains(['#', ' '])
+        || kind.chars().any(char::is_control)
+        || kind.match_indices('%').any(|(i, _)| {
+            !kind
+                .as_bytes()
+                .get(i + 1..i + 3)
+                .is_some_and(|p| p.iter().all(u8::is_ascii_hexdigit))
+        })
     {
-        return Err(Error::invalid("invalid credential type or issuer"));
+        return Err(Error::invalid("malformed credential type"));
     }
-    sqlx::query("INSERT INTO nuts_trust(credential_type,issuer,trusted) VALUES($1,$2,$3) ON CONFLICT(credential_type,issuer) DO UPDATE SET trusted=excluded.trusted")
-        .bind(kind).bind(issuer).bind(i16::from(enabled)).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn trust(tx: &mut Tx, kind: &str, issuer: &str, enabled: bool) -> Result<()> {
+    check_type(kind)?;
+    // The full issuer and credential type are in the primary key. Bound
+    // both before reaching PostgreSQL's B-tree index tuple limit.
+    if issuer.len() > 2048 || nuts_vdr::parse_did(issuer).is_err() {
+        return Err(Error::invalid("invalid credential issuer"));
+    }
+    if !enabled {
+        sqlx::query("DELETE FROM nuts_trust WHERE credential_type=$1 AND issuer=$2")
+            .bind(kind)
+            .bind(issuer)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
+    // Repeated grants retain their order and do not contend on the sequence.
+    // Older releases stored an explicit zero for issuers removed from trust.
+    let inserted = sqlx::query(
+        "INSERT INTO nuts_trust(credential_type,issuer,trusted) VALUES($1,$2,1)
+         ON CONFLICT(credential_type,issuer) DO UPDATE SET trusted=1 WHERE nuts_trust.trusted=0",
+    )
+    .bind(kind)
+    .bind(issuer)
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() != 0 {
+        let position: i64 = sqlx::query_scalar(
+            "INSERT INTO nuts_trust_sequence(credential_type,last_position) VALUES($1,1)
+             ON CONFLICT(credential_type) DO UPDATE
+             SET last_position=nuts_trust_sequence.last_position+1
+             RETURNING CAST(last_position AS BIGINT)",
+        )
+        .bind(kind)
+        .fetch_one(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE nuts_trust SET sort_position=$1 WHERE credential_type=$2 AND issuer=$3",
+        )
+        .bind(position)
+        .bind(kind)
+        .bind(issuer)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 impl Vcr {
@@ -276,16 +325,49 @@ impl Vcr {
         Ok(())
     }
     pub async fn issuers(&self, kind: &str, trusted: bool) -> Result<Vec<String>> {
+        check_type(kind)?;
+        // vcr/vcr.go Untrusted walks the complete registry issuer index.
+        // The requested type selects the trust list to subtract from it.
         let query = if trusted {
-            "SELECT issuer FROM nuts_trust WHERE credential_type=$1 AND trusted=1 ORDER BY issuer"
+            "SELECT issuer FROM nuts_trust WHERE credential_type=$1 AND trusted=1
+             ORDER BY sort_position,issuer"
         } else {
-            "SELECT DISTINCT c.issuer FROM nuts_registry r JOIN credential c ON r.credential_id=c.id WHERE c.type=$1 AND NOT EXISTS (SELECT 1 FROM nuts_trust t WHERE t.credential_type=c.type AND t.issuer=c.issuer AND t.trusted=1) ORDER BY c.issuer"
+            "SELECT DISTINCT c.issuer FROM nuts_registry r JOIN credential c ON r.credential_id=c.id
+             WHERE NOT EXISTS (SELECT 1 FROM nuts_trust t
+                WHERE t.credential_type=$1 AND t.issuer=c.issuer AND t.trusted=1)
+             ORDER BY c.issuer"
         };
-        Ok(sqlx::query_scalar(query)
-            .bind(kind)
-            .fetch_all(self.db.pool())
-            .instrument(self.db.sql_span("SELECT"))
-            .await?)
+        let mut issuers = Vec::new();
+        let mut budget = ResultBudget::default();
+        async {
+            let mut rows = sqlx::query_scalar::<_, String>(query)
+                .bind(kind)
+                .fetch(self.db.pool());
+            while let Some(issuer) = rows.try_next().await? {
+                budget.charge(issuer.len())?;
+                issuers.push(issuer);
+            }
+            Ok::<_, Error>(())
+        }
+        .instrument(self.db.sql_span("SELECT"))
+        .await?;
+        if trusted {
+            return Ok(issuers);
+        }
+        // Release the database cursor before resolution. Local lookups may
+        // need the sole connection of an in-memory SQLite database.
+        stream::iter(issuers)
+            .map(|issuer| async move {
+                match self.vdr.resolve(&issuer, None).await {
+                    Ok(_) => Ok(Some(issuer)),
+                    Err(e) if e.status == axum::http::StatusCode::CONFLICT => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })
+            .buffered(8)
+            .try_filter_map(|issuer| async { Ok(issuer) })
+            .try_collect()
+            .await
     }
     pub async fn registered(&self, id: &str) -> Result<Credential> {
         let raw:String=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN nuts_registry r ON r.credential_id=c.id WHERE c.id=$1")

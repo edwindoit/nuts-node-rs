@@ -217,6 +217,20 @@ def replicas(postgres):
             creds=list(pool.map(make,nodes))
             indexes=[int(claims(v)["vc"]["credentialStatus"][0]["statusListIndex"]) for v in creds]
             assert sorted(indexes)==list(range(24))
+            listing=B+"/verifier/Parallel/trusted"
+            issuers=["did:web:clinic-"+str(i)+".example.org" for i in range(12)]
+            def grant(pair):
+                n,issuer=pair
+                n.internal(B+"/verifier/trust","POST",{"issuer":issuer,"credentialType":"Parallel"},status=204)
+            batch=list(zip(nodes,[d for d in issuers for _ in range(2)],strict=True))
+            list(pool.map(grant,batch))
+            order=primary.internal(listing)
+            assert len(order)==len(issuers) and set(order)==set(issuers)
+            list(pool.map(grant,reversed(batch)))
+            assert replica.internal(listing)==order
+            replica.internal(B+"/verifier/trust","DELETE",{"issuer":order[0],"credentialType":"Parallel"},status=204)
+            grant((primary,order[0]))
+            assert replica.internal(listing)==order[1:]+order[:1]
             for n in nodes[:2]:
                 verify(n,"vc",creds[0])
             first=quote(claims(creds[0])["jti"],safe="")
@@ -237,7 +251,7 @@ def replicas(postgres):
                 return n.internal(A+"dpop/validate","POST",signed)["valid"]
             assert sum(pool.map(validate,nodes))==1
     print("PASS  two processes sharing", "PostgreSQL" if postgres else "SQLite",
-          "subject, 24 status positions, one revocation and one DPoP consumption")
+          "subject, ordered trust, 24 status positions, one revocation and one DPoP consumption")
 
 
 def browser():

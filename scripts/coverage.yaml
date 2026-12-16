@@ -6,6 +6,8 @@ api:
   monitoring/v1.yaml: Implemented, Rust metrics and live SQL diagnostics
   crypto/v1.yaml: Implemented
   vcr/vcr_v2.yaml: Implemented, web credentials
+  vcr/vcr_v2.yaml#listUntrusted: Resolving all registry issuers outside type-specific trust
+  vcr/vcr_v2.yaml#listTrusted: Trust grant order per credential type
   vcr/vcr_v2.yaml#searchVCs: Expanded IRI paths and phonetic organization search
   vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service and local TLS binding
   auth/iam.partial.yaml#statusList: Signed StatusList2021
