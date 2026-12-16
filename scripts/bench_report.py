@@ -63,6 +63,17 @@ def report(data):
         go,rust=(med(k,"rps") for k in KINDS)
         lat=" | ".join(f"{med(k,v):,.0f}" for v in ("p50_us","p99_us") for k in KINDS)
         rows.append(f"| {title} | {go:,.0f} | {rust:,.0f} | {rust/go:.2f}× | {lat} |")
+    rows.extend(["", "## Variation across runs", "",
+        "These are the smallest and largest observations across the trials. The request counts exclude warm-up. The p99 columns give the range of the per-trial percentiles in microseconds.", "",
+        "| Request | Go requests | Rust requests | Go req/s | Rust req/s | Go p99 | Rust p99 |",
+        "|---|---:|---:|---:|---:|---:|---:|"])
+    for name,title in OPERATIONS.items():
+        def span(kind,key):
+            values=[t[name][key] for t in trials[kind]]
+            return f"{min(values):,.0f}–{max(values):,.0f}"
+        counts=[f"{sum(t[name]['count'] for t in trials[kind]):,}" for kind in KINDS]
+        ranges=[span(kind,key) for key in ("rps","p99_us") for kind in KINDS]
+        rows.append("| "+" | ".join([title,*counts,*ranges])+" |")
     rows.extend(["","## Startup and resident memory","",
         "| Server | Median startup, ms | Startup range, ms | Ready RSS, MiB | Loaded RSS, MiB |",
         "|---|---:|---:|---:|---:|"])
@@ -98,7 +109,7 @@ def report(data):
         f"- Time covers writing the request through reading and checking the body. Histograms round up to one microsecond. There were {slow:,} samples at or above the one-second bucket. An out-of-range p99 stops the client.",
         "- This closed-loop load includes client costs. It measures latency under fixed concurrency and can understate queuing delays under sustained overload. These figures cannot predict performance on a remote network, a PostgreSQL deployment or another machine.",
         "", "## Reproduction", "",
-        "From the repository root, build the pinned Go program and Rust release. The microbenchmark needs a Rust toolchain. The HTTP harness also needs Python 3.11 or later and Go. Raw trials, binary SHA-256 digests and Criterion estimates are in [measurements.json](benchmarks/measurements.json).",
+        "From the repository root, build the pinned Go program and Rust release. The microbenchmark needs a Rust toolchain. The HTTP harness also needs Python 3.11 or later and Go. Raw trials, binary SHA-256 digests and Criterion estimates are in [measurements.json](benchmarks/measurements.json). To regenerate this document from those measurements alone, run `python3 scripts/bench_report.py --replay`.",
         "", "```sh",
         "scripts/oracle.sh",
         "cargo build --locked --release -p nuts-node",
