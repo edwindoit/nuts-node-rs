@@ -5,6 +5,7 @@ agreements through the common key_reference schema before starting the nodes.
 """
 from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
 from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 import sqlite3
@@ -89,6 +90,31 @@ def signatures(node):
     print("PASS ", node.kind, "JWT, embedded and detached JWS via independent EdDSA, ES256, ES384, PS256 verification")
 
 
+def credentials(*nodes):
+    cases = json.loads(subprocess.check_output(["node", DRIVER, "credentials"]))
+    assert len(cases) == 16
+    for node in nodes:
+        for case in cases:
+            jwt = case["jwt"]
+            header, data, sig = jwt.split(".")
+            assert ("kid" in json.loads(unb64(header))) == case["hasKid"]
+            allowed = case["alg"] != "RS512"
+            if case["alg"].startswith("PS"):
+                assert len(json.loads(unb64(data))["iss"]) > 370
+            changed = ("A" if sig[0] != "A" else "B") + sig[1:]
+            for wire, expected in ((jwt, allowed), (case["expired"], False), (".".join([header, data, changed]), False)):
+                response = node.internal("/internal/vcr/v2/verifier/vc", "POST", {"verifiableCredential":wire})
+                assert response["validity"] == expected, (node.kind, case["alg"], case["hasKid"], expected)
+            for delta in (-1, 0, 599, 600):
+                t=datetime.fromtimestamp(case["now"]+delta,timezone.utc).isoformat()
+                response = node.internal("/internal/vcr/v2/verifier/vp", "POST",
+                                         {"verifiablePresentation":case["vp"],"validAt":t})
+                assert response["validity"]==(allowed and 0<=delta<600), (node.kind,case["alg"],case["hasKid"],delta,response)
+                if response["validity"]:
+                    assert response["credentials"] is None
+        print("PASS ", node.kind, "did:jwk VC and VP, seven algorithms, key IDs, RS512, time boundaries and forged signatures")
+
+
 def exchange(sender, receiver):
     for alg, info in receiver.agreements.items():
         if alg == "EdDSA":
@@ -136,6 +162,7 @@ def exchange(sender, receiver):
 
 if __name__ == "__main__":
     with provision("go") as go, provision("rust") as rust:
+        credentials(go,rust)
         signatures(go)
         signatures(rust)
         exchange(go, rust)

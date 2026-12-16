@@ -174,6 +174,9 @@ async fn verify_vp(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
             .map(|p| Value::Array(p.credentials.into_iter().map(|c| c.raw).collect()))
     };
     Ok(Json(match result {
+        Ok(credentials) if credentials.as_array().is_some_and(Vec::is_empty) => {
+            json!({"validity":true,"credentials":null})
+        }
         Ok(credentials) => json!({"validity":true,"credentials":credentials}),
         Err(e) => json!({"validity":false,"message":e.detail}),
     }))

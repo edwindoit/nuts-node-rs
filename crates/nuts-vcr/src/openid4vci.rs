@@ -408,7 +408,7 @@ impl Vcr {
         if proof["proof_type"] != "jwt" {
             return Err(invalid());
         }
-        let jws = Compact::parse(field(proof, "jwt")?)?;
+        let jws = Compact::parse_iam(field(proof, "jwt")?)?;
         let kid = jws.kid()?;
         if jws.header()["typ"] != PROOF || kid.split_once('#').map(|x| x.0) != Some(holder) {
             return Err(invalid());

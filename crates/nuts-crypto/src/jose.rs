@@ -5,7 +5,12 @@ use nuts_core::{BODY_LIMIT, Error, Result, b64, field, now, unb64, values};
 use serde_json::{Value, json};
 
 pub fn check_times(claims: &Value, skew: i64, require_exp: bool) -> Result<()> {
-    let n = now();
+    check_times_at(claims, now(), skew, require_exp)
+}
+/// Check signed NumericDate fields against the API's effective verification
+/// time. Credential JWTs use the tag's zero-skew JOSE validation while
+/// linked-data and proof protocols have their own skew allowances.
+pub fn check_times_at(claims: &Value, n: i64, skew: i64, require_exp: bool) -> Result<()> {
     if !(0..=60).contains(&skew) {
         return Err(Error::invalid("invalid clock skew"));
     }
@@ -14,7 +19,9 @@ pub fn check_times(claims: &Value, skew: i64, require_exp: bool) -> Result<()> {
             let time = t
                 .as_i64()
                 .ok_or_else(|| Error::invalid("invalid JWT time"))?;
-            if (key == "exp" && time <= n - skew) || (key != "exp" && time > n + skew) {
+            if (key == "exp" && time <= n.saturating_sub(skew))
+                || (key != "exp" && time > n.saturating_add(skew))
+            {
                 return Err(Error::invalid("JWT outside validity period"));
             }
         } else if key == "exp" && require_exp {
@@ -95,6 +102,20 @@ impl<'a> Compact<'a> {
             encoded,
             sig,
         })
+    }
+    /// Accept only the v6 protocol algorithms before resolving a remote key.
+    /// The SSH token middleware has a separate algorithm set including RS512.
+    pub fn parse_iam(token: &'a str) -> Result<Self> {
+        let signed = Self::parse(token)?;
+        if !crate::IAM_ALGORITHMS.contains(&signed.alg()?) {
+            return Err(Error::invalid("unsupported v6 signature algorithm"));
+        }
+        Ok(signed)
+    }
+    /// Consume the parser to keep its protected fields alongside a verified
+    /// credential. As with header(), this does not authenticate the input.
+    pub fn into_header(self) -> Value {
+        self.header
     }
     /// The immutable protected header is untrusted until signature verification.
     pub fn header(&self) -> &Value {

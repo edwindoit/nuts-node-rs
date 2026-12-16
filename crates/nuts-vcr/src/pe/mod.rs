@@ -260,7 +260,8 @@ impl Definition {
     }
     pub fn validate_format(&self, p: &Presentation) -> Result<()> {
         let compatible = if let Some(s) = p.raw.as_str() {
-            self.formats.allows_vp("jwt_vp", Compact::parse(s)?.alg()?)
+            self.formats
+                .allows_vp("jwt_vp", Compact::parse_iam(s)?.alg()?)
         } else {
             self.formats.allows_vp("ldp_vp", ld::PROOF)
         };

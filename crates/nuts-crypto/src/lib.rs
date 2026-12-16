@@ -13,7 +13,7 @@ pub const IAM_ALGORITHMS: [&str; 7] = [
 ];
 
 pub use dpop::{Dpop, ProofTarget};
-pub use jose::{Compact, audience, check_times};
+pub use jose::{Compact, audience, check_times, check_times_at};
 pub use jwe::{EncryptedMessage, decrypt, encrypt, jwe_header};
 pub use key::{Algorithm, PrivateKey, PublicKey};
 pub use nuts_core::strict_json;

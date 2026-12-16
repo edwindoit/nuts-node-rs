@@ -166,70 +166,74 @@ impl Vcr {
         }
     }
     async fn authenticate_presentation(&self, raw: &Value, at: i64) -> Result<Presentation> {
-        let (holder, doc, id, created, expires, nonce, audiences, claims) =
-            if let Some(token) = raw.as_str() {
-                let jws = Compact::parse(token)?;
-                let kid = jws.kid()?;
-                let key = self
-                    .vdr
-                    .key(kid, "assertionMethod", Some(jws.header()))
-                    .await?;
-                let claims = jws.claims(&key)?;
-                let signer = kid.split_once('#').ok_or_else(invalid)?.0;
-                if field(&claims, "sub")? != signer
-                    || claims.get("iss").is_some_and(|i| i != signer)
-                    || number(&claims, "iat")?.is_some_and(|t| t > at.saturating_add(5))
-                {
-                    return Err(wrong_holder());
-                }
-                let created = number(&claims, "nbf")?
-                    .or(number(&claims, "iat")?)
-                    .ok_or_else(invalid)?;
-                let mut audiences = Vec::new();
-                for a in values(&claims["aud"]) {
-                    audiences.push(a.as_str().ok_or_else(invalid)?.to_owned())
-                }
-                let vp = claims["vp"].clone();
-                if vp.get("proof").is_some() {
-                    return Err(invalid());
-                }
-                (
-                    signer.to_string(),
-                    vp,
-                    field(&claims, "jti")?.to_owned(),
-                    created,
-                    number(&claims, "exp")?,
-                    text(&claims, "nonce")?.map(String::from),
-                    audiences,
-                    claims,
-                )
-            } else {
-                if values(&raw["verifiableCredential"])
-                    .iter()
-                    .any(Value::is_string)
-                {
-                    return Err(mixed());
-                }
-                let holder = self.contexts.verify(&self.vdr, raw, false).await?;
-                let p = proof(raw)?;
-                let nonce = text(p, "nonce")?;
-                let challenge = text(p, "challenge")?;
-                if let (Some(a), Some(b)) = (nonce, challenge)
-                    && !secret_eq(a, b)
-                {
-                    return Err(invalid());
-                }
-                (
-                    holder,
-                    raw.clone(),
-                    field(raw, "id")?.to_owned(),
-                    parse_time(field(p, "created")?)?,
-                    time_field(p, "expires")?,
-                    nonce.or(challenge).map(String::from),
-                    text(p, "domain")?.into_iter().map(String::from).collect(),
-                    Value::Null,
-                )
-            };
+        let (holder, doc, id, created, expires, nonce, audiences, claims) = if let Some(token) =
+            raw.as_str()
+        {
+            let jws = Compact::parse_iam(token)?;
+            let mut kid = jws.kid()?;
+            let full_id;
+            if kid.starts_with("did:jwk:") && !kid.contains('#') {
+                full_id = format!("{kid}#0");
+                kid = &full_id;
+            }
+            let key = self
+                .vdr
+                .key(kid, "assertionMethod", Some(jws.header()))
+                .await?;
+            let claims = jws.claims(&key)?;
+            nuts_crypto::check_times_at(&claims, at, 0, false)?;
+            let signer = kid.split_once('#').ok_or_else(invalid)?.0;
+            if field(&claims, "sub")? != signer || claims.get("iss").is_some_and(|i| i != signer) {
+                return Err(wrong_holder());
+            }
+            let created = number(&claims, "nbf")?
+                .or(number(&claims, "iat")?)
+                .ok_or_else(invalid)?;
+            let mut audiences = Vec::new();
+            for a in values(&claims["aud"]) {
+                audiences.push(a.as_str().ok_or_else(invalid)?.to_owned())
+            }
+            let vp = claims["vp"].clone();
+            if vp.get("proof").is_some() {
+                return Err(invalid());
+            }
+            (
+                signer.to_string(),
+                vp,
+                field(&claims, "jti")?.to_owned(),
+                created,
+                number(&claims, "exp")?,
+                text(&claims, "nonce")?.map(String::from),
+                audiences,
+                claims,
+            )
+        } else {
+            if values(&raw["verifiableCredential"])
+                .iter()
+                .any(Value::is_string)
+            {
+                return Err(mixed());
+            }
+            let holder = self.contexts.verify(&self.vdr, raw, false).await?;
+            let p = proof(raw)?;
+            let nonce = text(p, "nonce")?;
+            let challenge = text(p, "challenge")?;
+            if let (Some(a), Some(b)) = (nonce, challenge)
+                && !secret_eq(a, b)
+            {
+                return Err(invalid());
+            }
+            (
+                holder,
+                raw.clone(),
+                field(raw, "id")?.to_owned(),
+                parse_time(field(p, "created")?)?,
+                time_field(p, "expires")?,
+                nonce.or(challenge).map(String::from),
+                text(p, "domain")?.into_iter().map(String::from).collect(),
+                Value::Null,
+            )
+        };
         lifetime(created, expires, at)?;
         if !has(&doc, "type", "VerifiablePresentation")
             || !has(&doc, "@context", ld::VC)
@@ -290,7 +294,7 @@ impl Vcr {
         let p = self.authenticate_presentation(raw, at).await?;
         let credentials = values(&p.document["verifiableCredential"]);
         for v in credentials {
-            let doc = decode_document(v)?;
+            let (doc, _) = decode_document(v)?;
             if doc["credentialSubject"]["id"] != p.holder {
                 return Err(wrong_holder());
             }

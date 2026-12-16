@@ -67,8 +67,15 @@ impl Credential {
     /// Store the exact wire value once. Different documents must never
     /// overwrite a credential referenced by an issuer, wallet or directory.
     pub async fn persist(&self, tx: &mut Tx) -> Result<()> {
-        if self.subject.len() > 370 || !self.subject.starts_with("did:") {
-            return Err(Error::invalid("credential subject must be a DID"));
+        // The pinned SQL schema limits persisted identifiers. Stateless
+        // verification can use longer self-describing DIDs, including RSA.
+        if self.id.len() > 415
+            || self.issuer.len() > 370
+            || self.subject.len() > 370
+            || self.kind.len() > 100
+            || !self.subject.starts_with("did:")
+        {
+            return Err(Error::invalid("credential does not fit the v6 SQL schema"));
         }
         let raw = raw_string(&self.raw)?;
         let result=sqlx::query("INSERT INTO credential(id,issuer,subject_id,raw,type) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING")

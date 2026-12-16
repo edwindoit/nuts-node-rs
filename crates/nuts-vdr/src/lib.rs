@@ -242,7 +242,7 @@ impl Vdr {
     /// Resolve the protected key by its declared purpose. Never use an
     /// embedded JWK in place of the issuer's authorized signing key.
     pub async fn verify_jwt(&self, token: &str, relation: &str) -> Result<(String, Value)> {
-        let jws = Compact::parse(token)?;
+        let jws = Compact::parse_iam(token)?;
         let kid = jws.kid()?;
         let key = self.key(kid, relation, Some(jws.header())).await?;
         let claims = jws.claims(&key)?;

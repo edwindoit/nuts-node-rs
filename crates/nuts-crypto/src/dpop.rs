@@ -88,11 +88,10 @@ impl Dpop {
         if token.len() > 16384 {
             return Err(Error::invalid("DPoP proof too long"));
         }
-        let jws = Compact::parse(token)?;
+        let jws = Compact::parse_iam(token)?;
         if jws.header()["typ"] != "dpop+jwt"
             || jws.header().get("x5c").is_some()
             || jws.header().get("kid").is_some()
-            || !crate::IAM_ALGORITHMS.contains(&jws.alg()?)
         {
             return Err(Error::invalid("invalid DPoP header"));
         }

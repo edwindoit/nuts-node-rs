@@ -54,7 +54,7 @@ impl Auth {
         let url = self.well_known(client, "openid-configuration")?;
         let reply = self.0.http.get(url.as_str()).await?.success()?;
         let raw = std::str::from_utf8(&reply.body).map_err(|_| bad_entity())?;
-        let signed = Compact::parse(raw.trim())?;
+        let signed = Compact::parse_iam(raw.trim())?;
         let entity_kid = signed.kid()?;
         let did = entity_kid.split_once('#').ok_or_else(bad_entity)?.0;
         if !sender_matches(did, client) {
@@ -274,7 +274,7 @@ impl Auth {
             (false, true) => self.fetch_request(query, expected, client).await?,
             _ => return Err(OAuth::invalid("signed request object required")),
         };
-        let signed = Compact::parse(&raw).map_err(|_| request_error())?;
+        let signed = Compact::parse_iam(&raw).map_err(|_| request_error())?;
         let kid = signed.kid().map_err(|_| request_error())?;
         let signer = kid.split_once('#').ok_or_else(request_error)?.0;
         if !sender_matches(signer, client) {

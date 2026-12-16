@@ -230,7 +230,7 @@ impl Contexts {
         if credential && document["issuer"] != controller {
             return Err(Error::invalid("issuer does not control proof key"));
         }
-        let jws = Compact::parse(field(proof, "jws")?)?;
+        let jws = Compact::parse_iam(field(proof, "jws")?)?;
         if jws.header()["b64"] != false || jws.header().get("kid").is_some_and(|id| id != kid) {
             return Err(invalid());
         }

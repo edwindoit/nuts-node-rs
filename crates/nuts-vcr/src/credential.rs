@@ -27,7 +27,11 @@ impl Credential {
         }
     }
     pub fn valid_at(&self, at: i64) -> bool {
-        lifetime(self.issued, self.expires, at).is_ok()
+        if self.raw.is_string() {
+            self.issued <= at && self.expires.is_none_or(|t| t > at)
+        } else {
+            lifetime(self.issued, self.expires, at).is_ok()
+        }
     }
     pub fn subject_data(&self) -> &Value {
         values(&self.document["credentialSubject"])
@@ -38,17 +42,20 @@ impl Credential {
     /// go through verify_credential before reaching a wallet or policy.
     pub(crate) fn stored(raw: &str) -> Result<Self> {
         let raw = crate::parse_raw(raw)?;
-        let document = decode_document(&raw)?;
-        Self::from_document(raw, document)
+        let (document, header) = decode_document(&raw)?;
+        Self::from_document(raw, document, header)
     }
-    fn from_document(raw: Value, mut document: Value) -> Result<Self> {
+    fn from_document(raw: Value, mut document: Value, header: Option<Value>) -> Result<Self> {
+        if raw.is_string() != header.is_some() {
+            return Err(Error::invalid("inconsistent credential representation"));
+        }
         let id = field(&document, "id")?.to_owned();
         let issuer = field(&document, "issuer")?.to_owned();
         let cs = &document["credentialSubject"];
         let subject = field(cs, "id")?.to_owned();
-        if id.len() > 415
-            || issuer.len() > 370
-            || subject.len() > 500
+        if id.len() > 8320
+            || issuer.len() > 8192
+            || subject.len() > 8192
             || !issuer.starts_with("did:")
             || !has(&document, "@context", ld::VC)
             || !has(&document, "type", "VerifiableCredential")
@@ -67,9 +74,6 @@ impl Credential {
             .find(|&s| s != "VerifiableCredential")
             .unwrap_or("VerifiableCredential")
             .to_owned();
-        if kind.len() > 100 {
-            return Err(Error::invalid("credential type too long"));
-        }
         let issued = parse_time(field(&document, "issuanceDate")?)?;
         let expires = time_field(&document, "expirationDate")?;
         if kind == "NutsOrganizationCredential" || kind == "NutsAuthorizationCredential" {
@@ -92,11 +96,10 @@ impl Credential {
             }
         }
         if kind == "X509Credential" {
-            let jws = Compact::parse(
-                raw.as_str()
-                    .ok_or_else(|| Error::invalid("X509Credential requires a JWT"))?,
-            )?;
-            nuts_vdr::validate_x509_assertions(&issuer, cs, jws.header(), issued, expires)?;
+            let protected = header
+                .as_ref()
+                .ok_or_else(|| Error::invalid("X509Credential requires a JWT"))?;
+            nuts_vdr::validate_x509_assertions(&issuer, cs, protected, issued, expires)?;
         }
         if document.get("credentialStatus").is_some() {
             if !has(&document, "@context", ld::STATUS)
@@ -109,8 +112,8 @@ impl Credential {
                 crate::status::Entry::parse(entry)?;
             }
         }
-        let proof_type = if let Some(token) = raw.as_str() {
-            Compact::parse(token)?.alg()?.to_owned()
+        let proof_type = if let Some(protected) = header {
+            field(&protected, "alg")?.to_owned()
         } else {
             values(&raw["proof"])
                 .first()
@@ -197,27 +200,32 @@ fn validate_authorization(cs: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn peek_claims(token: &str) -> Result<Value> {
-    Compact::parse(token)?;
-    let segment = token
-        .split('.')
-        .nth(1)
+// Used only for routing a did:jwk key lookup, restoring authenticated
+// records, or reporting the explicitly requested holder-only proof result.
+fn peek_claims(jws: &Compact<'_>) -> Result<Value> {
+    let (_, segment) = jws
+        .signing_input()
+        .split_once('.')
         .ok_or_else(|| Error::invalid("invalid JWT"))?;
     strict_json(&unb64(segment)?)
 }
-pub(crate) fn decode_document(raw: &Value) -> Result<Value> {
+pub(super) fn decode_document(raw: &Value) -> Result<(Value, Option<Value>)> {
     if let Some(token) = raw.as_str() {
-        from_claims(&peek_claims(token)?)
+        let signed = Compact::parse_iam(token)?;
+        Ok((
+            from_claims(peek_claims(&signed)?)?,
+            Some(signed.into_header()),
+        ))
     } else {
-        normalize_subject(raw.clone())
+        Ok((normalize_subject(raw.clone())?, None))
     }
 }
 fn normalize_subject(mut doc: Value) -> Result<Value> {
-    if doc["credentialSubject"].is_array() {
-        let [one] = values(&doc["credentialSubject"]) else {
+    if let Some(Value::Array(items)) = doc.get_mut("credentialSubject") {
+        let [one] = items.as_mut_slice() else {
             return Err(Error::invalid("expected one credential subject"));
         };
-        doc["credentialSubject"] = one.clone();
+        doc["credentialSubject"] = one.take();
     }
     if !doc["credentialSubject"].is_object() {
         return Err(Error::invalid("missing credential subject"));
@@ -231,8 +239,13 @@ fn merge(doc: &mut Value, key: &str, val: &str) -> Result<()> {
     doc[key] = val.into();
     Ok(())
 }
-fn from_claims(claims: &Value) -> Result<Value> {
-    let mut doc = normalize_subject(claims["vc"].clone())?;
+fn from_claims(mut claims: Value) -> Result<Value> {
+    let vc = claims
+        .get_mut("vc")
+        .map(Value::take)
+        .ok_or_else(|| Error::invalid("missing vc"))?;
+    let mut doc = normalize_subject(vc)?;
+    let claims = &claims;
     if doc.get("proof").is_some() {
         return Err(Error::invalid(
             "JWT credentials may not contain nested proofs",
@@ -363,14 +376,19 @@ impl Vcr {
         if raw.is_object() {
             doc = raw.clone()
         }
-        Credential::from_document(raw, doc)
+        let header = raw
+            .as_str()
+            .map(Compact::parse_iam)
+            .transpose()?
+            .map(Compact::into_header);
+        Credential::from_document(raw, doc, header)
     }
     /// Authentication and profile checks without an outbound status fetch.
     /// Used for status list credentials which must not themselves refer to
     /// another status list.
     pub(crate) async fn authenticate_credential(&self, raw: &Value, at: i64) -> Result<Credential> {
-        let document = if let Some(token) = raw.as_str() {
-            let jws = Compact::parse(token)?;
+        let (document, header) = if let Some(token) = raw.as_str() {
+            let jws = Compact::parse_iam(token)?;
             let fallback;
             let kid = match jws.header().get("kid") {
                 Some(Value::String(k)) if k.starts_with("did:jwk:") && !k.contains('#') => {
@@ -379,7 +397,7 @@ impl Vcr {
                 }
                 Some(Value::String(k)) => k,
                 None => {
-                    let peek = peek_claims(token)?;
+                    let peek = peek_claims(&jws)?;
                     let issuer = field(&peek, "iss")?;
                     if !issuer.starts_with("did:jwk:") {
                         return Err(Error::invalid("missing signing key ID"));
@@ -394,14 +412,13 @@ impl Vcr {
                 .key(kid, "assertionMethod", Some(jws.header()))
                 .await?;
             let claims = jws.claims(&key)?;
-            if kid.split_once('#').map(|x| x.0) != Some(field(&claims, "iss")?)
-                || number(&claims, "iat")?.is_some_and(|t| t > at.saturating_add(5))
-            {
+            nuts_crypto::check_times_at(&claims, at, 0, false)?;
+            if kid.split_once('#').map(|x| x.0) != Some(field(&claims, "iss")?) {
                 return Err(Error::invalid(
                     "credential issuer or issuance time mismatch",
                 ));
             }
-            from_claims(&claims)?
+            (from_claims(claims)?, Some(jws.into_header()))
         } else {
             self.contexts.verify(&self.vdr, raw, true).await?;
             let p = proof(raw)?;
@@ -410,9 +427,9 @@ impl Vcr {
                 time_field(p, "expires")?,
                 at,
             )?;
-            normalize_subject(raw.clone())?
+            (normalize_subject(raw.clone())?, None)
         };
-        let credential = Credential::from_document(raw.clone(), document)?;
+        let credential = Credential::from_document(raw.clone(), document, header)?;
         lifetime(credential.issued, credential.expires, at)?;
         Ok(credential)
     }
@@ -482,7 +499,7 @@ impl Vcr {
         {
             return Err(Error::invalid("invalid holder assertion"));
         }
-        let credential = Credential::from_document(raw.clone(), doc)?;
+        let credential = Credential::from_document(raw.clone(), doc, None)?;
         lifetime(credential.issued, credential.expires, at)?;
         Ok(credential)
     }
