@@ -1,6 +1,7 @@
 """HTTPS interop for both proof formats and signed StatusList2021 credentials."""
 import base64
 import copy
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json
@@ -92,7 +93,37 @@ def exchange(a,b,issuer,holder,name,fmt):
     assert b.internal(path)==[]
     print("PASS ",a.kind,"->",b.kind,fmt,"issuance, wallet, VP, signature failures and revocation")
 
+def revocation_views(node):
+    name,doc=node.create("revocation-views")
+    did=doc["id"]
+    held=B+"/holder/"+name+"/vc"
+    issued=B+"/issuer/vc/search?"+urlencode({"issuer":did,"credentialType":KIND,"subject":did})
+    def find(path,vc):
+        records=node.internal(path)["verifiableCredentials"]
+        return next(v for v in records if v["verifiableCredential"]==vc)
+    for fmt in ("ldp_vc","jwt_vc"):
+        vc=issue(node,did,did,fmt)
+        cid=claims(vc)["jti"] if isinstance(vc,str) else vc["id"]
+        load(node,name,vc)
+        assert "revocation" not in find(issued,vc)
+        assert "revocation" not in find(held+"/search",vc)
+        vp=node.internal(B+"/holder/vp","POST",{"verifiableCredentials":[vc],"challenge":"binding","domain":"example.org",
+                                              "format":fmt.replace("_vc","_vp")})
+        def check(**extra):
+            return node.internal(B+"/verifier/vp","POST",{"verifiablePresentation":vp,**extra})
+        assert check()["validity"] and check(verifyCredentials=False)["credentials"]==[vc]
+        assert not check(validAt="2000-01-01T00:00:00Z")["validity"]
+        node.internal(B+"/issuer/vc/"+quote(cid,safe=""),"DELETE",status=204)
+        assert not check()["validity"] and check(verifyCredentials=False)["validity"]
+        assert node.internal(held)==[]
+        rev=find(issued,vc)["revocation"]
+        assert datetime.fromisoformat(rev.pop("date").replace("Z","+00:00")).timestamp()==0
+        assert rev=={"subject":cid,"issuer":did,"reason":"revocation"}
+        assert find(held+"/search",vc)["revocation"]=={"subject":cid,"issuer":did,"date":"0001-01-01T00:00:00Z"}
+    print("PASS ",node.kind,"issuer and wallet revocation views, proof-only and validAt checks")
+
 def local(node):
+    revocation_views(node)
     name,doc=node.create("status-test")
     did=doc["id"]
     bad=template(did,did)
@@ -125,6 +156,7 @@ def main():
         for a,b,i,h in [(g,r,gd,rd),(r,g,rd,gd)]:
             for fmt in ("ldp_vc","jwt_vc"):
                 exchange(a,b,i,h,b.kind,fmt)
+        revocation_views(g)
         local(r)
 
 if __name__=="__main__":

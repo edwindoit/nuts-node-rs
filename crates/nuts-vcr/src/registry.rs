@@ -2,7 +2,7 @@
 //! Go flattens @id and @value at their current path. A type only activates
 //! its scoped context. An @list contributes values without an extra level.
 mod phonetics;
-use crate::{Credential, Vcr};
+use crate::{Credential, Vcr, repository::ResultBudget};
 use nuts_core::{Error, Result, b64, digest, now};
 use nuts_storage::Tx;
 use serde_json::Value;
@@ -12,7 +12,6 @@ use tracing::Instrument;
 
 const MAX_TERMS: usize = 512;
 const MAX_FILTERS: usize = 32;
-const MAX_RESULT_BYTES: usize = 20 * 1024 * 1024;
 const PAGE: usize = 16;
 
 fn child(path: &Sha256, iri: &str) -> Sha256 {
@@ -283,7 +282,7 @@ impl Vcr {
         let (sql, args) = terms.query(allow_untrusted)?;
         let mut results = Vec::new();
         let mut after = String::new();
-        let mut bytes = 0;
+        let mut budget = ResultBudget::default();
         loop {
             let mut page = sqlx::query_as(&sql).bind(&after);
             for arg in &args {
@@ -300,12 +299,7 @@ impl Vcr {
                 after = id;
                 let c = Credential::stored(&raw)?;
                 if c.valid_at(now()) && !self.revoked(&c).await.unwrap_or(true) {
-                    bytes += raw.len();
-                    if bytes > MAX_RESULT_BYTES {
-                        return Err(Error::invalid(
-                            "registry result too large, narrow the query",
-                        ));
-                    }
+                    budget.charge(raw.len())?;
                     results.push(c);
                 }
             }

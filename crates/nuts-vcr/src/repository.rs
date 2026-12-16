@@ -1,9 +1,44 @@
-use crate::{Credential, Vcr, raw_string};
+use crate::{Credential, Vcr, parse_raw, raw_string};
+use futures::TryStreamExt;
 use nuts_core::{Error, Result, now, timestamp};
 use nuts_storage::Tx;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use tracing::Instrument;
+
+const MAX_RESULT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CREDENTIALS: usize = 16_384;
+
+/// Limit both wire data and per-item metadata before materializing large
+/// wallet, issuer or distributed registry responses.
+#[derive(Default)]
+pub(super) struct ResultBudget {
+    bytes: usize,
+    count: usize,
+}
+impl ResultBudget {
+    pub fn charge(&mut self, len: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(len);
+        self.count += 1;
+        if self.bytes > MAX_RESULT_BYTES || self.count > MAX_CREDENTIALS {
+            return Err(Error::invalid("too many credentials, narrow the query"));
+        }
+        Ok(())
+    }
+}
+pub(super) fn entry(raw: Value, revocation: Option<Value>) -> Value {
+    let mut item = serde_json::Map::new();
+    item.insert("verifiableCredential".into(), raw);
+    if let Some(revocation) = revocation {
+        item.insert("revocation".into(), revocation);
+    }
+    Value::Object(item)
+}
+pub(super) fn results(entries: Vec<Value>) -> Value {
+    let mut response = serde_json::Map::new();
+    response.insert("verifiableCredentials".into(), Value::Array(entries));
+    Value::Object(response)
+}
 
 fn missing() -> Error {
     Error::missing("credential not found")
@@ -130,21 +165,54 @@ impl Vcr {
         Ok(())
     }
     pub async fn wallet(&self, holder: &str, valid_only: bool) -> Result<Vec<Credential>> {
-        let records:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN wallet_credential w ON c.id=w.credential_id WHERE w.holder_did=$1 ORDER BY c.id")
-            .bind(holder).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
-        let mut result = Vec::with_capacity(records.len());
-        for raw in records {
-            let credential = Credential::stored(&raw)?;
-            if credential.subject != holder {
-                return Err(Error::internal());
+        let mut budget = ResultBudget::default();
+        let mut records = Vec::new();
+        // Drain the bounded result before any nested status lookups. A
+        // :memory: database has only one connection.
+        async {
+            let mut rows = sqlx::query_scalar::<_, String>(
+                "SELECT c.raw FROM credential c JOIN wallet_credential w ON c.id=w.credential_id
+                 WHERE w.holder_did=$1 ORDER BY c.id",
+            )
+            .bind(holder)
+            .fetch(self.db.pool());
+            while let Some(raw) = rows.try_next().await? {
+                budget.charge(raw.len())?;
+                let credential = Credential::stored(&raw)?;
+                if credential.subject != holder {
+                    return Err(Error::internal());
+                }
+                records.push(credential);
             }
-            if !valid_only
-                || (credential.valid_at(now()) && !self.revoked(&credential).await.unwrap_or(true))
-            {
-                result.push(credential)
+            Ok(())
+        }
+        .instrument(self.db.sql_span("SELECT"))
+        .await?;
+        if !valid_only {
+            return Ok(records);
+        }
+        let mut result = Vec::with_capacity(records.len());
+        let at = now();
+        for c in records {
+            if c.valid_at(at) && !self.revoked(&c).await.unwrap_or(true) {
+                result.push(c)
             }
         }
         Ok(result)
+    }
+    pub(super) async fn search_wallet(&self, holder: &str) -> Result<Value> {
+        let records = self.wallet(holder, false).await?;
+        let mut entries = Vec::with_capacity(records.len());
+        for c in records {
+            // vcr/verifier.GetRevocation knows the bit, but has no reason
+            // or revocation time. A Go zero time is part of the v2 response.
+            let revocation = self
+                .revoked(&c)
+                .await?
+                .then(|| json!({"subject":c.id, "issuer":c.issuer, "date":"0001-01-01T00:00:00Z"}));
+            entries.push(entry(c.raw, revocation));
+        }
+        Ok(results(entries))
     }
     pub async fn issued(&self, id: &str) -> Result<Credential> {
         let raw: String = sqlx::query_scalar(
@@ -156,18 +224,43 @@ impl Vcr {
         .ok_or_else(missing)?;
         Credential::stored(&raw)
     }
-    pub async fn issued_by(
+    pub(super) async fn search_issued(
         &self,
         issuer: &str,
         kind: &str,
         subject: Option<&str>,
-    ) -> Result<Vec<Credential>> {
+    ) -> Result<Value> {
         if !issuer.starts_with("did:") || kind.is_empty() {
             return Err(Error::invalid("missing issuer or credential type"));
         }
-        let rows:Vec<String>=sqlx::query_scalar("SELECT c.raw FROM credential c JOIN issued_credential i ON i.id=c.id WHERE c.issuer=$1 AND c.type=$2 AND ($3='' OR c.subject_id=$3) ORDER BY c.id")
-            .bind(issuer).bind(kind).bind(subject.unwrap_or("")).fetch_all(self.db.pool()).instrument(self.db.sql_span("SELECT")).await?;
-        rows.iter().map(|r| Credential::stored(r)).collect()
+        // All issued entries are local. One indexed statement captures both
+        // the immutable credential and revocation state at the same instant.
+        let mut budget = ResultBudget::default();
+        let mut entries = Vec::new();
+        async {
+            let mut rows = sqlx::query_as::<_, (String, String, i64)>(
+                "SELECT c.id, c.raw, CAST(CASE WHEN EXISTS(
+                    SELECT 1 FROM status_list_entry s WHERE s.credential_id=c.id
+                 ) THEN 1 ELSE 0 END AS BIGINT)
+                 FROM credential c JOIN issued_credential i ON i.id=c.id
+                 WHERE c.issuer=$1 AND c.type=$2 AND ($3='' OR c.subject_id=$3)
+                 ORDER BY c.id",
+            )
+            .bind(issuer).bind(kind).bind(subject.unwrap_or("")).fetch(self.db.pool());
+            while let Some((id,raw,revoked)) = rows.try_next().await? {
+                budget.charge(raw.len())?;
+                // v6.2.23 maps the unmatched RevokedAt field to Unix zero.
+                // Keep the actual time in SQL and the sentinel on the wire.
+                let revocation = if revoked != 0 {
+                    Some(json!({"subject":id,"issuer":issuer,"reason":"revocation","date":timestamp(0)?}))
+                } else {
+                    None
+                };
+                entries.push(entry(parse_raw(&raw)?,revocation));
+            }
+            Ok::<(), Error>(())
+        }.instrument(self.db.sql_span("SELECT")).await?;
+        Ok(results(entries))
     }
     pub async fn change_trust(&self, kind: &str, issuer: &str, enabled: bool) -> Result<()> {
         let mut tx = self.db.begin().await?;
@@ -196,16 +289,23 @@ impl Vcr {
         }
         Ok(credential)
     }
-    pub async fn results(&self, credentials: Vec<Credential>) -> Result<Value> {
-        let mut entries = Vec::with_capacity(credentials.len());
-        for c in credentials {
-            let mut item = json!({"verifiableCredential":c.raw});
-            if self.revoked(&c).await? {
-                let date:Option<i64>=sqlx::query_scalar("SELECT CAST(created_at AS BIGINT) FROM status_list_entry WHERE credential_id=$1 LIMIT 1").bind(&c.id).fetch_optional(self.db.pool()).await?;
-                item["revocation"] = json!({"subject":c.id,"issuer":c.issuer,"reason":"revocation","date":timestamp(date.unwrap_or_default())?});
-            }
-            entries.push(item);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_budget_limits_data_and_small_records() {
+        let mut bytes = ResultBudget::default();
+        bytes.charge(MAX_RESULT_BYTES).unwrap();
+        assert!(bytes.charge(1).is_err());
+        assert!(bytes.charge(usize::MAX).is_err());
+
+        let mut count = ResultBudget::default();
+        for _ in 0..MAX_CREDENTIALS {
+            count.charge(1).unwrap();
         }
-        Ok(json!({"verifiableCredentials":entries}))
+        assert!(count.charge(1).is_err());
     }
 }

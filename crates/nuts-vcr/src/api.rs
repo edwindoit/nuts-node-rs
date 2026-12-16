@@ -1,4 +1,4 @@
-use crate::{Vcr, field, time_field};
+use crate::{Vcr, field, repository, time_field};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -74,7 +74,13 @@ async fn search(State(v): State<Vcr>, body: Bytes) -> Result<Json<Value>> {
         )
         .await
         .map_err(|e| e.at("SearchVCs"))?;
-    Ok(Json(v.results(records).await?))
+    // Registry search has already excluded expired and revoked credentials.
+    Ok(Json(repository::results(
+        records
+            .into_iter()
+            .map(|c| repository::entry(c.raw, None))
+            .collect(),
+    )))
 }
 #[derive(Deserialize)]
 struct Search {
@@ -92,8 +98,10 @@ async fn search_issued(
         .kind
         .ok_or_else(|| Error::required_query("credentialType"))?;
     let issuer = q.issuer.ok_or_else(|| Error::required_query("issuer"))?;
-    let records = v.issued_by(&issuer, &kind, q.subject.as_deref()).await?;
-    Ok(Json(v.results(records).await?))
+    Ok(Json(
+        v.search_issued(&issuer, &kind, q.subject.as_deref())
+            .await?,
+    ))
 }
 async fn revoke(State(v): State<Vcr>, Path(id): Path<String>) -> Result<StatusCode> {
     v.revoke(&id).await.map_err(|e| e.at("RevokeVC"))?;
@@ -170,8 +178,7 @@ async fn wallet(State(v): State<Vcr>, Path(subject): Path<String>) -> Result<Jso
 }
 async fn search_wallet(State(v): State<Vcr>, Path(subject): Path<String>) -> Result<Json<Value>> {
     let did = v.vdr.subject_did(&subject).await?;
-    let records = v.wallet(&did, false).await?;
-    Ok(Json(v.results(records).await?))
+    Ok(Json(v.search_wallet(&did).await?))
 }
 async fn load(
     State(v): State<Vcr>,
