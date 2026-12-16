@@ -30,7 +30,7 @@ CASES = {
     "RFC7662/extended": "Extended introspection",
     "RFC7662/unknown_sqlite": "Unknown token",
 }
-JSON_CASES = {"vp": "JWT presentation claims", "extended": "Extended introspection"}
+JSON_CASES = {"vp": "JWT presentation claims", "extended": "Extended introspection", "ldp": "Signed JSON-LD credential"}
 SERVERS = {"go": "Go v6.2.23", "r1": "Rust R1", "r2": "Rust R2 turbo"}
 ALLOCATORS = {"native": "System", "mimalloc": "mimalloc", "jemalloc": "jemalloc"}
 
@@ -104,7 +104,7 @@ def validate(data):
     http, ab = data["http"], data["ablation"]
     check_run(http, SERVERS)
     check_run(ab["build"], ["r1", "fat", *ALLOCATORS])
-    check_run(ab["paths"], ["base", "ld", "shared", "grouped", "simd"])
+    check_run(ab["paths"], ["base", "ld", "shared", "grouped", "wide", "tight", "simd"])
     check_run(ab["allocators"], ALLOCATORS)
     check_run(ab["pgo"], ["plain", "serde", "pgo"])
     for key in ("paths", "allocators", "pgo"):
@@ -119,7 +119,7 @@ def validate(data):
     assert ab["paths"]["sha256"]["simd"] == ab["allocators"]["sha256"]["mimalloc"]
     assert ab["allocators"]["sha256"][data["allocator"]] == ab["pgo"]["sha256"]["plain"]
     if data["allocator"] == "mimalloc":
-        assert ab["paths"]["sha256"]["grouped"] == ab["pgo"]["sha256"]["serde"]
+        assert ab["paths"]["sha256"]["tight"] == ab["pgo"]["sha256"]["serde"]
     assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
     training = data["pgo_training"]
     assert re.fullmatch(r"[a-f0-9]{64}", training["profile_sha256"])
@@ -172,7 +172,8 @@ def ablations(data):
         ("JSON-LD digest reuse", "paths", "base", "ld"),
         ("Shared router state", "paths", "ld", "shared"),
         ("SQLite group commit", "paths", "shared", "grouped"),
-        ("SIMD encoding on mimalloc", "paths", "grouped", "simd"),
+        ("Compact cached bodies", "paths", "grouped", "tight"),
+        ("SIMD encoding on mimalloc", "paths", "tight", "simd"),
         ("mimalloc after code changes", "allocators", "native", "mimalloc"),
         ("jemalloc after code changes", "allocators", "native", "jemalloc"),
         ("SIMD encoding recheck", "pgo", "serde", "plain"),
@@ -240,7 +241,10 @@ def report(data):
             pairs = [f"{metric(alloc,k,op):,.0f} / {metric(alloc,k,op,'p99_us'):,.0f}" for op in OPERATIONS]
             rows.append([f"{label} · {title}", *pairs, f"{ready:.1f}", f"{loaded:.1f}"])
     out += table(["Allocator", "Status", "DID", "Active", "JWT", "JSON-LD", "New token", "Ready", "Loaded"], rows)
+    paths = data["ablation"]["paths"]
     out += ["### Encoder on real protocol values", "",
+            f"The first SIMD implementation retained spare capacity reserved for worst-case string escaping. Loaded RSS was {memory(paths,'wide')[1]:.1f} MiB. Storing only the occupied bytes brought it to {memory(paths,'simd')[1]:.1f} MiB on the same allocator. The equivalent compact serde_json build used {memory(paths,'tight')[1]:.1f} MiB.",
+            "",
             "Criterion measures both encoders on the same decoded objects in the R2 executable. Each pair must produce identical bytes. Times are in nanoseconds.", ""]
     rows = []
     for key, title in JSON_CASES.items():

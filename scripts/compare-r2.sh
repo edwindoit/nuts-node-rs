@@ -93,14 +93,18 @@ path_comparison() (
         CARGO_TARGET_DIR="$work/target-$variant" NUTS_SIMD_JSON=0 \
             NUTS_TURBO_OUT="$bin/$variant" "$work/$variant/scripts/build-turbo.sh"
     done
+    snapshot encoder 1da23ef15fd6
+    export CARGO_TARGET_DIR="$work/target-encoder"
+    NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/grouped" "$work/encoder/scripts/build-turbo.sh"
+    NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/wide" "$work/encoder/scripts/build-turbo.sh"
     export CARGO_TARGET_DIR="$work/target-current"
-    NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/grouped" scripts/build-turbo.sh
+    NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/tight" scripts/build-turbo.sh
     NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/simd" scripts/build-turbo.sh
     check_source "$inputs"
-    check_binaries "$bin/mimalloc" "$bin/ld" "$bin/shared" "$bin/grouped" "$bin/simd"
+    check_binaries "$bin/mimalloc" "$bin/ld" "$bin/shared" "$bin/grouped" "$bin/wide" "$bin/tight" "$bin/simd"
     python3 scripts/benchmark.py --no-go --out "$out/paths.json" \
         --rust "base=$bin/mimalloc" --rust "ld=$bin/ld" --rust "shared=$bin/shared" \
-        --rust "grouped=$bin/grouped" --rust "simd=$bin/simd"
+        --rust "grouped=$bin/grouped" --rust "wide=$bin/wide" --rust "tight=$bin/tight" --rust "simd=$bin/simd"
 )
 
 allocator_comparison() {
@@ -122,7 +126,7 @@ final_comparison() {
     # Repeat the encoder comparison beside the PGO control, using the
     # selected allocator and reversing the order of the first comparison.
     if [[ $base == mimalloc ]]; then
-        cp "$bin/grouped" "$bin/late-serde"
+        cp "$bin/tight" "$bin/late-serde"
     else
         NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/late-serde" scripts/build-turbo.sh
     fi

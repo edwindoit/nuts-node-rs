@@ -67,6 +67,8 @@ struct Fixture {
     auth: Auth,
     policy: Definition,
     credentials: Vec<Credential>,
+    #[cfg(feature = "simd-json")]
+    linked_data: Value,
     token: String,
 }
 
@@ -119,6 +121,10 @@ async fn setup() -> Fixture {
     let endpoint = "https://bench.example/oauth2/app";
     let vp=vcr.present(did,&selection.credentials(&credentials).unwrap(),
         &json!({"format":"jwt_vp","includeHolder":true,"domain":endpoint,"expires":timestamp(now()+5).unwrap(),"nonce":random_token()})).await.unwrap();
+    #[cfg(feature = "simd-json")]
+    let linked_data = vcr.issue(&json!({"type":"NutsOrganizationCredential","format":"ldp_vc",
+        "issuer":did,"credentialSubject":{"id":did,"organization":{"city":"Delft","name":"Clinic A"}},
+        "withStatusList2021Revocation":false})).await.unwrap().raw;
     let auth = Auth::new(&cfg, db, vcr, keys, http).await.unwrap();
     let form = form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "vp_token-bearer")
@@ -146,6 +152,8 @@ async fn setup() -> Fixture {
         auth,
         policy,
         credentials,
+        #[cfg(feature = "simd-json")]
+        linked_data,
         token,
     }
 }
@@ -193,7 +201,11 @@ fn authorization(c: &mut Criterion) {
         let payload = nuts_core::unb64(jwt.split('.').nth(1).unwrap()).unwrap();
         let claims = nuts_core::strict_json(&payload).unwrap();
         let mut group = c.benchmark_group("JSON");
-        for (case, input) in [("vp", claims), ("extended", extended)] {
+        for (case, input) in [
+            ("vp", claims),
+            ("extended", extended),
+            ("ldp", f.linked_data),
+        ] {
             assert_eq!(nuts_core::wire_json(&input).unwrap(), input.to_string());
             group.bench_function(format!("serde_{case}"), |b| {
                 b.iter(|| serde_json::to_string(black_box(&input)).unwrap())
