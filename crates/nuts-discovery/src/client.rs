@@ -65,6 +65,12 @@ impl Discovery {
             return Ok(());
         }
         let _poll = s.polling.lock().await;
+        let _page = self
+            .0
+            .sync_slots
+            .acquire()
+            .await
+            .map_err(|_| Error::internal())?;
         let prior = self.cursor(s).await?;
         let mut page = self.fetch(s, prior.1).await?;
         if page.seed == prior.0 {
@@ -246,7 +252,33 @@ impl Discovery {
         }
         Ok(())
     }
-    async fn revalidate(&self, s: &Service) -> Result<()> {
+    async fn validate_record(
+        &self,
+        s: &Service,
+        id: &str,
+        raw: String,
+        previous: i64,
+    ) -> Result<()> {
+        match self.verify(s, raw.into()).await {
+            Err(e) if e.is_revoked() => {
+                // Preserve the replay marker until the original proof expires.
+                sqlx::query("DELETE FROM discovery_presentation WHERE id=$1")
+                    .bind(id)
+                    .execute(self.0.db.pool())
+                    .await?;
+            }
+            Err(_) if previous != 0 => {
+                sqlx::query("UPDATE discovery_presentation SET validated=0 WHERE id=$1")
+                    .bind(id)
+                    .execute(self.0.db.pool())
+                    .await?;
+            }
+            Ok(_) if previous == 0 => self.restore_validity(s, id).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) async fn revalidate(&self, s: &Service) -> Result<()> {
         let mut cursor = String::new();
         loop {
             let rows: Vec<(String, String, i64)> = sqlx::query_as(
@@ -258,19 +290,37 @@ impl Discovery {
             .bind(now())
             .fetch_all(self.0.db.pool())
             .await?;
-            if rows.is_empty() {
+            let Some((last, _, _)) = rows.last() else {
                 return Ok(());
+            };
+            cursor.clone_from(last);
+            stream::iter(rows)
+                .map(|(id, raw, previous)| async move {
+                    self.validate_record(s, &id, raw, previous).await
+                })
+                .buffer_unordered(4)
+                .try_collect::<()>()
+                .await?;
+        }
+    }
+
+    fn clock(&self) -> tokio::time::Interval {
+        let mut clock = interval(self.0.interval.max(Duration::from_millis(50)));
+        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        clock
+    }
+    async fn service_loop(&self, service: &Service) {
+        let mut clock = self.clock();
+        loop {
+            clock.tick().await;
+            if self.refresh(service).await.is_err() {
+                tracing::warn!("discovery refresh failed")
             }
-            for (id, raw, previous) in rows {
-                let valid = i64::from(self.verify(s, raw.into()).await.is_ok());
-                if valid != previous {
-                    sqlx::query("UPDATE discovery_presentation SET validated=$1 WHERE id=$2")
-                        .bind(valid)
-                        .bind(&id)
-                        .execute(self.0.db.pool())
-                        .await?;
-                }
-                cursor = id;
+            if self.sync(service).await.is_err() {
+                tracing::warn!("discovery sync failed")
+            }
+            if self.revalidate(service).await.is_err() {
+                tracing::warn!("discovery revalidation failed")
             }
         }
     }
@@ -278,24 +328,20 @@ impl Discovery {
         if self.0.services.is_empty() || self.0.interval.is_zero() {
             return;
         }
-        let mut clock = interval(self.0.interval.max(Duration::from_millis(50)));
-        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            clock.tick().await;
-            for service in self.0.services.values() {
-                if self.refresh(service).await.is_err() {
-                    tracing::warn!("discovery refresh failed")
-                }
-                if self.sync(service).await.is_err() {
-                    tracing::warn!("discovery sync failed")
-                }
-                if self.revalidate(service).await.is_err() {
-                    tracing::warn!("discovery revalidation failed")
+        // One cancellable timer per configured service. Slow peers cannot
+        // hold up the pruning timer or every subsequent service in ID order.
+        // Global semaphores bound simultaneous page downloads and validations.
+        let services =
+            futures::future::join_all(self.0.services.values().map(|s| self.service_loop(s)));
+        let cleanup = async {
+            let mut clock = self.clock();
+            loop {
+                clock.tick().await;
+                if self.prune().await.is_err() {
+                    tracing::warn!("discovery pruning failed")
                 }
             }
-            if self.prune().await.is_err() {
-                tracing::warn!("discovery pruning failed")
-            }
-        }
+        };
+        tokio::join!(services, cleanup);
     }
 }

@@ -436,7 +436,7 @@ impl Vcr {
     pub async fn verify_credential(&self, raw: &Value, at: i64) -> Result<Credential> {
         let credential = self.authenticate_credential(raw, at).await?;
         if self.revoked(&credential).await? {
-            return Err(Error::invalid("credential is revoked"));
+            return Err(Error::credential_revoked());
         }
         Ok(credential)
     }

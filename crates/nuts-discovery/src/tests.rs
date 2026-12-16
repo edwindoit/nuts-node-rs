@@ -89,6 +89,27 @@ async fn atomic_replay_and_retraction() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn restored_proof_reappears_once_after_cursor_advanced() -> Result<()> {
+    let (_dir, d, did) = setup().await?;
+    let s = d.service(SERVICE)?;
+    let vp = presentation(&d, &did, SERVICE, 300, None).await?;
+    d.register(s, vp.clone()).await?;
+    let id: String =
+        sqlx::query_scalar("UPDATE discovery_presentation SET validated=0 RETURNING id")
+            .fetch_one(d.0.db.pool())
+            .await?;
+    let before = d.delta(s, 0).await?;
+    assert_eq!(before.timestamp, 1);
+    assert!(before.entries.is_empty() && d.search(s, BTreeMap::new()).await?.is_empty());
+    tokio::try_join!(d.revalidate(s), d.revalidate(s))?;
+    d.restore_validity(s, &id).await?;
+    let page = d.delta(s, before.timestamp).await?;
+    assert_eq!(page.timestamp, 2);
+    assert_eq!(page.entries[&2], vp);
+    assert!(d.register(s, vp).await.is_err());
+    Ok(())
+}
+#[tokio::test]
 async fn expiry_pruning_and_bound_search() -> Result<()> {
     let (_dir, d, did) = setup().await?;
     let s = d.service(SERVICE)?;

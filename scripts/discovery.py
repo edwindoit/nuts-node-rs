@@ -1,12 +1,17 @@
 """Pinned discovery shell assertions and cross-implementation directory checks."""
 from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import sqlite3
+import tempfile
+import threading
+from pathlib import Path
 import json
 import os
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from harness import REF, Node, tls_nodes
 from upstream import shell
-from vcr import claims, issue, load, modify
+from vcr import B, claims, issue, load, modify
 
 S = "dev:eOverdracht2023"
 P = "/discovery/"+S
@@ -116,6 +121,50 @@ def rollover():
             wait_for(lambda:[r["credential_subject_id"] for r in b.internal(Q)]==[did])
     print("PASS  client resynchronizes after a server seed reset")
 
+def isolation():
+    """A stalled peer must not stop another service or hide its revocation."""
+    a,b=Node("rust"),Node("rust")
+    waiting,released=threading.Event(),threading.Event()
+    class Stalled(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+        def do_GET(self):
+            waiting.set()
+            released.wait(12)
+            self.send_response(503)
+            self.end_headers()
+    with tls_nodes(a,b),ThreadingHTTPServer(("127.0.0.1",0),Stalled) as server:
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        def two_services(directory):
+            service(a)(directory)
+            spec=json.loads(DEFINITION.read_text())
+            spec.update(id="aa:slow",endpoint=f"http://localhost:{server.server_port}/discovery/aa:slow")
+            (directory/"config/discovery/slow.json").write_text(json.dumps(spec))
+        flags=["--discovery.client.refreshinterval=100ms","--http.cache.maxbytes=0"]
+        try:
+            with tempfile.TemporaryDirectory() as work,a.run("--discovery.server.ids="+S,*flags,prepare=service(a)),b.run(*flags,prepare=two_services,workdir=work):
+                assert waiting.wait(2)
+                subject,doc=a.create("revoke")
+                vc=issue(a,doc["id"],doc["id"])
+                load(a,subject,vc)
+                a.internal(Q+"/"+subject,"POST")
+                wait_for(lambda:len(b.internal(Q))==1,3)
+                original=a.public(P)["entries"]["1"]
+                a.internal(B+"/issuer/vc/"+quote(vc["id"],safe=""),"DELETE",status=204)
+                wait_for(lambda:not a.internal(Q) and not b.internal(Q),3)
+                assert a.public(P)["entries"]=={}
+                post(a,original,400)
+                with sqlite3.connect(Path(work)/"data/sqlite.db") as db:
+                    assert db.execute("SELECT COUNT(*) FROM discovery_presentation").fetchone()[0]==0
+                assert not released.is_set()
+                released.set()
+        finally:
+            released.set()
+            server.shutdown()
+            thread.join()
+    print("PASS  independent polling and confirmed revocation pruning with a stalled discovery peer")
+
 def refresh():
     a,b=Node("rust"),Node("rust")
     with tls_nodes(a,b),a.run("--discovery.server.ids="+S,prepare=service(a,6)),b.run("--discovery.client.refreshinterval=150ms",prepare=service(a,6)):
@@ -134,3 +183,4 @@ if __name__=="__main__":
         interop("rust","go",postgres=True)
     rollover()
     refresh()
+    isolation()

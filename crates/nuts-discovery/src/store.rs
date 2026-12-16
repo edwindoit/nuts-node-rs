@@ -137,6 +137,43 @@ impl Discovery {
         Ok(())
     }
 
+    /// A client may have advanced past a temporary verification failure.
+    /// Publish a fresh cursor position when a hidden server record recovers.
+    /// A concurrent replacement or second recovery must not advance it twice.
+    pub(super) async fn restore_validity(&self, s: &Service, id: &str) -> Result<()> {
+        if !s.served {
+            sqlx::query(
+                "UPDATE discovery_presentation SET validated=1 WHERE id=$1 AND validated=0",
+            )
+            .bind(id)
+            .execute(self.0.db.pool())
+            .await?;
+            return Ok(());
+        }
+        let mut tx = self.0.db.begin().await?;
+        let when: i64 = sqlx::query_scalar(
+            "UPDATE discovery_service SET last_lamport_timestamp=last_lamport_timestamp+1
+             WHERE id=$1 RETURNING CAST(last_lamport_timestamp AS BIGINT)",
+        )
+        .bind(&s.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let change = sqlx::query(
+            "UPDATE discovery_presentation SET validated=1,lamport_timestamp=$1
+             WHERE id=$2 AND service_id=$3 AND validated=0 AND presentation_expiration>$4",
+        )
+        .bind(when)
+        .bind(id)
+        .bind(&s.id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        if change.rows_affected() == 1 {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn prune(&self) -> Result<()> {
         let mut tx = self.0.db.begin().await?;
         sqlx::query("DELETE FROM discovery_presentation WHERE presentation_expiration<=$1")

@@ -32,6 +32,7 @@ struct Inner {
     vcr: Vcr,
     http: Outbound,
     verify_slots: Semaphore,
+    sync_slots: Semaphore,
 }
 struct Service {
     id: String,
@@ -206,6 +207,7 @@ impl Discovery {
             vcr,
             http,
             verify_slots: Semaphore::new(16),
+            sync_slots: Semaphore::new(4),
         })))
     }
     fn service(&self, id: &str) -> Result<&Service> {
@@ -229,7 +231,7 @@ impl Discovery {
             .vcr
             .verify_presentation(&raw, now())
             .await
-            .map_err(|_| invalid())?;
+            .map_err(|e| if e.is_revoked() { e } else { invalid() })?;
         s.inspect(vp, now())
     }
     async fn register(&self, s: &Service, raw: Value) -> Result<()> {

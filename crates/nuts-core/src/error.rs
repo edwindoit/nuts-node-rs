@@ -15,6 +15,7 @@ pub struct Error {
     pub status: StatusCode,
     pub detail: Cow<'static, str>,
     pub operation: Option<&'static str>,
+    revoked: bool,
 }
 
 impl Error {
@@ -23,7 +24,19 @@ impl Error {
             status,
             detail: detail.into(),
             operation: None,
+            revoked: false,
         }
+    }
+    /// Only authenticated, affirmative revocation evidence sets this flag.
+    /// A timeout or unsupported list is never grounds to erase a record.
+    pub fn credential_revoked() -> Self {
+        Self {
+            revoked: true,
+            ..Self::invalid("credential is revoked")
+        }
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
     }
     pub fn invalid(msg: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, msg)
