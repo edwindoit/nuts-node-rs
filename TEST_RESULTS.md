@@ -6,14 +6,17 @@ These results apply to the pinned [Nuts Node v6.2.23](https://github.com/nuts-fo
 
 ## Build and contract checks
 
-The full native suite passed in both the debug and release profiles. Each profile ran the Rust tests, all ten Criterion checks, the reference comparisons and the process tests with a new PostgreSQL cluster. A clean debug rebuild reproduced all 171 process check results from both profiles. These include repeated checks with different peers and databases. The optimized server and the unmodified Go binary matched the SHA-256 digests in [the measurements](benchmarks/measurements.json).
+Release 1 passed the native suite in debug and release builds. A clean debug rebuild reproduced all 171 process checks. The archived [Release 1 measurements](benchmarks/measurements-r1.json) record the original binary digests.
+
+Release 2 passed the full portable release suite on SQLite and a new PostgreSQL cluster. All 171 process checks passed, including repeated checks with different peers and databases. The five additional Rust tests cover byte-exact JSON encoding, JSON-LD signature revalidation on cache hits, rollback of grouped claims, expiry and duplicate handling under contention, and the remaining lease time after delayed discovery acquisition.
 
 | Check | Result |
 |---|---|
 | Rust format and Clippy | Passed with all workspace targets and warnings denied |
-| Rust unit and integration tests | 63 passed by default. All 5 tests requiring database or reference fixtures passed separately. 68 in total |
-| Criterion | Ten cases passed. [Benchmarks](BENCHMARKS.md) gives the measured timings |
-| TLS dependency tree | No OpenSSL or native-tls package in the normal workspace dependency graph |
+| Rust unit and integration tests | 68 passed by default. All 5 tests requiring database or reference fixtures passed separately. 73 in total |
+| Criterion | Ten portable checks passed. [Benchmarks](BENCHMARKS.md) gives the measured timings |
+| Unsafe code | All 18 workspace targets declare `#![forbid(unsafe_code)]`. The workspace lint also forbids unsafe code |
+| TLS dependency tree | No OpenSSL or native-tls package in the workspace graph with all features enabled |
 | Generated inventory | All 105 OpenAPI operations and 105 Go configuration entries classified |
 | Internal and public HTTP | 69 in-scope operations compared on both listeners, with both nodes using SQLite and then both using PostgreSQL |
 | Legacy HTTP surface | All 36 excluded operations returned HTTP 404 on both Rust listeners with each database |
@@ -81,6 +84,9 @@ Tested with Rust 1.100.1, Go 1.26.12, PostgreSQL 16.11, Python 3.15.2, PyYAML 6.
 rustup component add clippy rustfmt
 scripts/integration.sh
 NUTS_TEST_PROFILE=release scripts/integration.sh
+
+# After building the host-specific executable as described in README.md
+NUTS_TEST_TURBO=1 NUTS_TEST_PROFILE=release scripts/integration.sh
 ```
 
 The release run checks the optimized test targets, server and example. The runner uses `pg_config --bindir` by default. Set `NUTS_TEST_PG_TOOLS` to an absolute path for another PostgreSQL installation. The script creates an isolated socket directory, initializes a test cluster with no TCP listener and removes the cluster on exit. It rebuilds the Go tools, checks the generated matrix and runs [verify.sh](scripts/verify.sh) including the fixture-dependent tests. Running `cargo test --locked --workspace` alone leaves 5 tests for the fixture runner.
