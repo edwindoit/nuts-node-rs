@@ -212,6 +212,15 @@ def report(data):
         before, after = (ct["r2"][f"JSON/{name}_{key}"]["point_estimate"] for name in ("serde", "simd"))
         rows.append([title, f"{before:,.1f}", f"{after:,.1f}", f"{before/after:.2f}×"])
     out += table(["Value", "serde_json", "sonic-rs", "Speedup"], rows)
+    out += [
+        "### Why these paths", "",
+        "On the M1 Pro, three-second [R1 stack samples](benchmarks/profile-r1.json) found JSON-LD processing in 1,536 of 1,988 non-wait samples during linked-data verification and 415 of 1,360 during service token issuance. Only 36 of 1,318 JWT verification samples showed selected JSON codec frames. Optimized code can inline calls. These counts guide profiling and do not estimate CPU time.",
+        "",
+        "R2 reuses the two normalization digests for a previously verified signed document under embedded contexts. The 2,048-entry cache keys on a SHA-256 digest of the entire encoded value. Remote contexts bypass it. Verification still resolves the key, checks the signature and applies time and status checks. The public DID and verifier routes share server state. File-backed SQLite can commit up to 16 already queued session claims together. Each caller waits for a successful commit.",
+        "",
+        "The local DID path already serves stored JSON. Active token hits reuse serialized responses. Discovery validates incoming pages and is outside these six workloads. A parser comparison mapped negative zero to positive zero with sonic-rs. The strict serde_json parser, duplicate and depth limits, raw values, float round trips and JSON-LD canonicalization remain unchanged. The SIMD feature only encodes decoded JWT claims, extended token evidence and the digest cache input.",
+        "",
+    ]
     out += ["## Microbenchmarks", "",
             "Go uses the median of three five-second `testing.B` runs. Rust uses Criterion with 80 samples, a two-second warm-up and a five-second measurement target. Brackets give Criterion’s 95% confidence intervals. Fixture generation is outside the timed loops.", ""]
     rows = []

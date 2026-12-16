@@ -1,0 +1,59 @@
+{
+  "release": "v6.2.23-r1",
+  "server_sha256": "025a9b342bac17f98364679d692173650ce159ce09f8254f785b8e4598ab97ee",
+  "platform": "Darwin 27.2.1 arm64",
+  "cpu": "Apple M1 Pro",
+  "tool": "macOS sample",
+  "seconds_per_operation": 3,
+  "interval_ms": 1,
+  "connections": 12,
+  "method": "Count leaf samples after excluding common thread-wait functions. Categories indicate matching frames anywhere in the stack. They can overlap. Optimized code can inline relevant calls.",
+  "categories": {
+    "active": "non-wait samples",
+    "normalization": "JSON-LD normalization, expansion, context processing or URDNA2015",
+    "sql": "SQLx, SQLite or selected file I/O functions",
+    "ec": "selected cryptography frames",
+    "alloc": "libsystem_malloc",
+    "json": "selected serde_json decoding or encoding frames and strict_json"
+  },
+  "samples": {
+    "did_web": {
+      "active": 1111,
+      "sql": 395,
+      "alloc": 168
+    },
+    "introspect": {
+      "active": 1091,
+      "sql": 83,
+      "alloc": 103
+    },
+    "jwt_vc": {
+      "active": 1318,
+      "ec": 365,
+      "sql": 225,
+      "alloc": 114,
+      "json": 36
+    },
+    "ldp_vc": {
+      "active": 1988,
+      "ec": 117,
+      "alloc": 778,
+      "sql": 83,
+      "json": 19,
+      "normalization": 1536
+    },
+    "s2s": {
+      "active": 1360,
+      "alloc": 263,
+      "ec": 228,
+      "sql": 394,
+      "json": 30,
+      "normalization": 415
+    },
+    "status": {
+      "active": 774,
+      "sql": 46,
+      "alloc": 81
+    }
+  }
+}
