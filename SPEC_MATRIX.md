@@ -9,6 +9,10 @@ The listener split follows http/engine.go. The public interface includes status 
 
 The node uses stricter DPoP target comparison (scheme and port included), a 60-second proof window plus bounded skew, and denies link-local metadata in every mode. Local development permits HTTP and loopback. Private address ranges require an explicit CIDR grant. HTTP redirects and proxy environment variables are disabled. RSA operations use AWS-LC, TLS uses rustls. The signed denylist is checked after the standard TLS verifier. The legacy gRPC CRL distribution service is excluded.
 
+Local subjects use one web DID. The public routes are `/iam/{id}/did.json` and `/.well-known/did.json`. The latter returns 404 if the root has no document. Only web subjects support local writes. Resolution supports web, key, jwk and x509. The x509 resolver requires the protected x5c chain, an explicit CA fingerprint and supported subject or SAN selectors. Weak keys, malformed services and unknown methods return 4xx. Public DID caching honors cache controls up to five minutes. Internal paths accept fully encoded DID parameters as well as Go's original form.
+
+The TLS test harness creates a temporary CA and loopback reverse proxy. Go on macOS uses the system trust store. The interop build adds that CA only to the Go test transport with a build overlay. The source checkout, operating system trust and signature checks remain unchanged. Other reference tests use the unmodified Go binary.
+
 ## Operations
 
 ### `auth/iam.partial.yaml`
@@ -61,7 +65,7 @@ The node uses stricter DPoP target comparison (scheme and port included), a 60-s
 |---|---|---|
 | `POST /internal/crypto/v1/sign_jwt` | signJwt | Implemented |
 | `POST /internal/crypto/v1/sign_jws` | signJws | Implemented |
-| `POST /internal/crypto/v1/encrypt_jwe` | encryptJwe | Pending VDR key resolution |
+| `POST /internal/crypto/v1/encrypt_jwe` | encryptJwe | Implemented |
 | `POST /internal/crypto/v1/decrypt_jwe` | decryptJwe | Implemented |
 
 ### `didman/v1.yaml`
@@ -168,18 +172,18 @@ The node uses stricter DPoP target comparison (scheme and port included), a 60-s
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /internal/vdr/v2/did/{did}` | resolveDID | Pending |
-| `POST /internal/vdr/v2/subject` | createSubject | Pending |
-| `GET /internal/vdr/v2/subject` | listSubjects | Pending |
-| `GET /internal/vdr/v2/subject/{id}` | subjectDIDs | Pending |
-| `DELETE /internal/vdr/v2/subject/{id}` | deactivate | Pending |
-| `POST /internal/vdr/v2/subject/{id}/service` | createService | Pending |
-| `GET /internal/vdr/v2/subject/{id}/service` | findServices | Pending |
-| `DELETE /internal/vdr/v2/subject/{id}/service/{serviceId}` | deleteService | Pending |
-| `POST /internal/vdr/v2/subject/{id}/service/{serviceId}` | updateService | Pending |
-| `POST /internal/vdr/v2/subject/{id}/verificationmethod` | addVerificationMethod | Pending |
-| `GET /iam/{id}/did.json` | getTenantWebDID | Pending |
-| `GET /.well-known/did.json` | getRootWebDID | Pending |
+| `GET /internal/vdr/v2/did/{did}` | resolveDID | Implemented, web subjects |
+| `POST /internal/vdr/v2/subject` | createSubject | Implemented, web subjects |
+| `GET /internal/vdr/v2/subject` | listSubjects | Implemented, web subjects |
+| `GET /internal/vdr/v2/subject/{id}` | subjectDIDs | Implemented, web subjects |
+| `DELETE /internal/vdr/v2/subject/{id}` | deactivate | Implemented, web subjects |
+| `POST /internal/vdr/v2/subject/{id}/service` | createService | Implemented, web subjects |
+| `GET /internal/vdr/v2/subject/{id}/service` | findServices | Implemented, web subjects |
+| `DELETE /internal/vdr/v2/subject/{id}/service/{serviceId}` | deleteService | Implemented, web subjects |
+| `POST /internal/vdr/v2/subject/{id}/service/{serviceId}` | updateService | Implemented, web subjects |
+| `POST /internal/vdr/v2/subject/{id}/verificationmethod` | addVerificationMethod | Implemented, web subjects |
+| `GET /iam/{id}/did.json` | getTenantWebDID | Implemented, web subjects |
+| `GET /.well-known/did.json` | getRootWebDID | Implemented, web subjects |
 
 ## Server options
 
@@ -221,7 +225,7 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `goldenhammer.enabled` | Excluded Golden Hammer |
 | `goldenhammer.interval` | Excluded Golden Hammer |
 | `help` | Implemented |
-| `http.cache.maxbytes` | Pending |
+| `http.cache.maxbytes` | Bounded did:web cache |
 | `http.client.allowedinternalcidrs` | Implemented |
 | `http.client.deniedcidrs` | Implemented |
 | `http.clientipheader` | Implemented |

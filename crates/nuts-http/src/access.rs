@@ -52,6 +52,9 @@ impl Access {
                 KeyData::Ecdsa(EcdsaPublicKey::NistP256(p)) => {
                     PublicKey::ec("P-256", p.as_bytes())?
                 }
+                KeyData::Ecdsa(EcdsaPublicKey::NistP521(p)) => {
+                    PublicKey::ec("P-521", p.as_bytes())?
+                }
                 KeyData::Ecdsa(EcdsaPublicKey::NistP384(p)) => {
                     PublicKey::ec("P-384", p.as_bytes())?
                 }
@@ -94,7 +97,7 @@ impl Access {
             || signed.header.get("x5c").is_some()
             || !matches!(
                 signed.alg()?,
-                "EdDSA" | "ES256" | "ES384" | "RS512" | "PS512"
+                "EdDSA" | "ES256" | "ES384" | "ES512" | "RS512" | "PS512"
             )
         {
             return Err(denied());

@@ -5,10 +5,11 @@ use aws_lc_rs::{
     signature::{self as sig, KeyPair as _},
 };
 use nuts_core::{Error, Result, b64, digest, field, unb64};
+use p521::elliptic_curve::sec1::ToEncodedPoint;
 use pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, LineEnding, SecretDocument};
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
-use signature::Signer;
+use signature::{Signer, Verifier};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -41,6 +42,8 @@ pub enum PublicKey {
     Ed25519(ed25519_dalek::VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
     P384(p384::ecdsa::VerifyingKey),
+    P521(p521::PublicKey),
+    X25519([u8; 32]),
     Rsa { n: Vec<u8>, e: Vec<u8> },
 }
 fn invalid() -> Error {
@@ -162,6 +165,9 @@ impl PublicKey {
         if let Ok(k) = p384::ecdsa::VerifyingKey::from_public_key_der(der) {
             return Ok(Self::P384(k));
         }
+        if let Ok(k) = p521::PublicKey::from_public_key_der(der) {
+            return Ok(Self::P521(k));
+        }
         if let Ok(k) = ed25519_dalek::VerifyingKey::from_public_key_der(der) {
             return Self::ed(k.as_bytes());
         }
@@ -181,6 +187,9 @@ impl PublicKey {
         match curve {
             "P-256" => p256::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
                 .map(Self::P256)
+                .map_err(|_| invalid()),
+            "P-521" => p521::PublicKey::from_sec1_bytes(bytes)
+                .map(Self::P521)
                 .map_err(|_| invalid()),
             "P-384" => p384::ecdsa::VerifyingKey::from_sec1_bytes(bytes)
                 .map(Self::P384)
@@ -211,12 +220,16 @@ impl PublicKey {
             return Err(Error::invalid("private JWK is forbidden"));
         }
         let key = match field(jwk, "kty")? {
+            "OKP" if jwk["crv"] == "X25519" => {
+                Self::X25519(unb64(field(jwk, "x")?)?.try_into().map_err(|_| invalid())?)
+            }
             "OKP" if jwk["crv"] == "Ed25519" => Self::ed(&unb64(field(jwk, "x")?)?)?,
             "EC" => {
                 let curve = field(jwk, "crv")?;
                 let size = match curve {
                     "P-256" => 32,
                     "P-384" => 48,
+                    "P-521" => 66,
                     _ => return Err(invalid()),
                 };
                 let x = unb64(field(jwk, "x")?)?;
@@ -224,7 +237,7 @@ impl PublicKey {
                 if x.len() != size || y.len() != size {
                     return Err(invalid());
                 }
-                let mut bytes = [0; 97];
+                let mut bytes = [0; 133];
                 bytes[0] = 4;
                 bytes[1..size + 1].copy_from_slice(&x);
                 bytes[size + 1..size * 2 + 1].copy_from_slice(&y);
@@ -238,6 +251,8 @@ impl PublicKey {
     pub fn jwk(&self) -> Value {
         match self {
             Self::Ed25519(k) => json!({"kty":"OKP","crv":"Ed25519","x":b64(k.as_bytes())}),
+            Self::P521(k) => ec_jwk("P-521", k.to_encoded_point(false).as_bytes()),
+            Self::X25519(k) => json!({"kty":"OKP","crv":"X25519","x":b64(k)}),
             Self::P256(k) => ec_jwk("P-256", k.to_encoded_point(false).as_bytes()),
             Self::P384(k) => ec_jwk("P-384", k.to_encoded_point(false).as_bytes()),
             Self::Rsa { n, e } => json!({"kty":"RSA","n":b64(n),"e":b64(e)}),
@@ -263,6 +278,15 @@ impl PublicKey {
                     &ed25519_dalek::Signature::from_slice(signature).map_err(|_| bad())?,
                 )
                 .map_err(|_| bad()),
+            (Self::P521(k), "ES512") => {
+                p521::ecdsa::VerifyingKey::from_sec1_bytes(k.to_encoded_point(false).as_bytes())
+                    .map_err(|_| bad())?
+                    .verify(
+                        data,
+                        &p521::ecdsa::Signature::from_slice(signature).map_err(|_| bad())?,
+                    )
+                    .map_err(|_| bad())
+            }
             (Self::P256(k), "ES256") => sig::UnparsedPublicKey::new(
                 &sig::ECDSA_P256_SHA256_FIXED,
                 k.to_encoded_point(false),

@@ -5,7 +5,7 @@ api:
   vdr/v1.yaml: Excluded did:nuts
   monitoring/v1.yaml: Implemented, Rust metrics and live SQL diagnostics
   crypto/v1.yaml: Implemented
-  crypto/v1.yaml#encryptJwe: Pending VDR key resolution
+  vdr/v2.yaml: Implemented, web subjects
 config:
   configfile: Implemented
   help: Implemented
@@ -23,7 +23,7 @@ config:
   http: Implemented
   http.internal.auth.type: token_v2 or disabled, no legacy token auth
   http.log: Metadata only, body logging always suppressed
-  http.cache: Pending
+  http.cache: Bounded did:web cache
   httpclient.timeout: Implemented
   internalratelimiter: No DAG writes, upstream limiter inactive for web only
   pki: Implemented for signed denylist

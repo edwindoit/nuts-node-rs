@@ -11,6 +11,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlsplit
 
+TOOLS = Path(os.getenv("NUTS_TOOLS","/tmp/nuts-tools"))
 ROOT = Path(__file__).resolve().parents[1]
 GO = Path(os.getenv("ORACLE", "/tmp/nuts-tools/nuts"))
 RUST = Path(os.getenv("RUST_NODE", Path(os.getenv("CARGO_TARGET_DIR", ROOT/"target"))/"debug"/"nuts-node"))
@@ -53,6 +54,8 @@ class Node:
         self.api_port = internal or port()
         self.pub = f"http://localhost:{self.pub_port}"
         self.api = f"http://localhost:{self.api_port}"
+        self.identity = self.pub
+        self.ca = None
     @contextmanager
     def run(self, *extra, prepare=None, workdir=None):
         with tempfile.TemporaryDirectory(prefix=f"nuts-{self.kind}-") as tmp:
@@ -60,14 +63,18 @@ class Node:
             if prepare:
                 prepare(directory)
             args = [str(self.binary),"server","--strictmode=false","--didmethods=web",
-                    "--url="+self.pub, "--http.internal.address=127.0.0.1:"+str(self.api_port),
+                    "--url="+self.identity, "--http.internal.address=127.0.0.1:"+str(self.api_port),
                     "--http.public.address=127.0.0.1:"+str(self.pub_port),
                     "--http.log=nothing", "--verbosity=warn", "--auth.authorizationendpoint.enabled=true"]
             if self.kind=="go":
                 args.extend(["--auth.contractvalidators=dummy","--auth.irma.autoupdateschemas=false"])
+            if self.ca and self.kind=="rust":
+                args.append("--tls.truststorefile="+str(self.ca))
             args.extend(extra)
             env = {k:v for k,v in os.environ.items() if not k.startswith("NUTS_")}
             env["NUTS_PKI_DENYLIST_URL"] = ""
+            if self.ca:
+                env["NUTS_INTEROP_CA"]=str(self.ca)
             with (directory/"process.log").open("wb") as log:
                 self.started = time.perf_counter_ns()
                 self.process = subprocess.Popen(args, cwd=directory, env=env, stdout=log, stderr=log)
@@ -103,4 +110,22 @@ class Node:
         assert result["documents"][0]["@context"][0]=="https://www.w3.org/ns/did/v1"
         return result["subject"], result["documents"][0]
     def resolve(self, did):
-        return self.internal("/internal/vdr/v2/did/"+quote(did,safe=""))
+        return self.internal("/internal/vdr/v2/did/"+quote(did,safe="%:"))
+
+@contextmanager
+def tls_nodes(*nodes):
+    """Expose just these test nodes behind an isolated HTTPS reverse proxy."""
+    with tempfile.TemporaryDirectory(prefix="nuts-tls-") as tmp:
+        ca = Path(tmp)/"ca.pem"
+        with subprocess.Popen([TOOLS/"tlsproxy",ca,*[str(n.pub_port) for n in nodes]],stdout=subprocess.PIPE,text=True) as proxy:
+            try:
+                ports=json.loads(proxy.stdout.readline())
+                for n,p in zip(nodes,ports,strict=True):
+                    n.ca=ca
+                    n.identity=f"https://localhost:{p}"
+                    if n.kind=="go":
+                        n.binary=TOOLS/"nuts-local-ca"
+                yield nodes
+            finally:
+                proxy.terminate()
+                proxy.wait(timeout=5)

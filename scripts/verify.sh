@@ -15,3 +15,6 @@ fi
 if [ -x "${ORACLE:-/tmp/nuts-tools/nuts}" ]; then
     python3 scripts/ops.py
 fi
+if [ -x "${NUTS_TOOLS:-/tmp/nuts-tools}/nuts-local-ca" ]; then
+    python3 scripts/vdr.py
+fi

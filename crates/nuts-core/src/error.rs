@@ -9,7 +9,7 @@ use std::borrow::Cow;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public diagnostics must be independent of secret data, raw URLs and SQL errors.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{detail}")]
 pub struct Error {
     pub status: StatusCode,

@@ -13,6 +13,7 @@ pub type Tx = Transaction<'static, Any>;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/001_nuts.sql"),
     include_str!("../migrations/002_runtime.sql"),
+    include_str!("../migrations/003_subject.sql"),
 ];
 
 #[derive(Clone)]
