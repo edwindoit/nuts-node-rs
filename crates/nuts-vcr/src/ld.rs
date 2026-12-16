@@ -5,7 +5,7 @@
 use json_ld::{
     Iri, IriBuf, JsonLdProcessor, LoadError, Loader, Options, RemoteDocument, expansion,
 };
-use nuts_core::{Config, Error, Outbound, Result, field, values};
+use nuts_core::{Config, Error, Outbound, Result, field, sha256, values, wire_json};
 use nuts_crypto::{Compact, strict_json};
 use nuts_vdr::{Signer, Vdr};
 use rdf_types::{Quad, generator::Blank};
@@ -79,6 +79,8 @@ pub struct Contexts {
     documents: Arc<Documents>,
     allowed: Arc<HashSet<String>>,
     remote: moka::future::Cache<String, Arc<Context>>,
+    // Only the two canonical hashes, never a proof decision or the credential.
+    digests: moka::sync::Cache<[u8; 32], [u8; 64]>,
     http: Outbound,
     work: Arc<Semaphore>,
 }
@@ -101,6 +103,7 @@ impl Contexts {
                     .collect(),
             ),
             remote: moka::future::Cache::new(32),
+            digests: moka::sync::Cache::new(2048),
             http,
             work: Arc::new(Semaphore::new(
                 std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8)),
@@ -164,15 +167,20 @@ impl Contexts {
         .await
         .map_err(|_| invalid())?
     }
-    async fn digest(&self, doc: &Value, proof: &Value) -> Result<[u8; 64]> {
-        let documents = self.documents(doc).await?;
+    async fn digest(
+        &self,
+        doc: &Value,
+        proof: &Value,
+        documents: Arc<Documents>,
+    ) -> Result<[u8; 64]> {
         let permit = self
             .work
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| Error::internal())?;
-        let doc = doc.clone();
+        let mut doc = doc.clone();
+        doc.as_object_mut().ok_or_else(invalid)?.remove("proof");
         let proof = proof.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = permit;
@@ -184,8 +192,8 @@ impl Contexts {
             proof["@context"] = json!([JWS]);
             check_terms(&doc, &documents, &[], 0)?;
             let mut hash = [0; 64];
-            hash[..32].copy_from_slice(&Sha256::digest(normalize(&proof, &documents)?));
-            hash[32..].copy_from_slice(&Sha256::digest(normalize(&doc, &documents)?));
+            hash[..32].copy_from_slice(&Sha256::digest(normalize(proof, &documents)?));
+            hash[32..].copy_from_slice(&Sha256::digest(normalize(doc, &documents)?));
             Ok(hash)
         })
         .await
@@ -210,7 +218,8 @@ impl Contexts {
             contexts.push(JWS.into())
         }
         validate_proof(&proof)?;
-        let data = self.digest(&document, &proof).await?;
+        let documents = self.documents(&document).await?;
+        let data = self.digest(&document, &proof, documents).await?;
         let header = json!({"kid":signer.kid,"b64":false,"crit":["b64"]});
         proof["jws"] = signer.key.jws(header, &data, true)?.into();
         document["proof"] = proof;
@@ -235,13 +244,22 @@ impl Contexts {
             return Err(invalid());
         }
         let key = vdr.key(kid, purpose, Some(jws.header())).await?;
-        let mut unsigned = document.clone();
-        unsigned
-            .as_object_mut()
-            .ok_or_else(invalid)?
-            .remove("proof");
-        let data = self.digest(&unsigned, proof).await?;
+        // The entire signed input fixes both the proof options and document.
+        // documents() copies the map on the first remote load. A remote
+        // context may change under the same URL, so never reuse its digest.
+        let documents = self.documents(document).await?;
+        let id = Arc::ptr_eq(&documents, &self.documents)
+            .then(|| wire_json(document).map(sha256))
+            .transpose()?;
+        let cached = id.and_then(|id| self.digests.get(&id));
+        let data = match cached {
+            Some(data) => data,
+            None => self.digest(document, proof, documents).await?,
+        };
         jws.verify_detached(&key, &data)?;
+        if let (Some(id), None) = (id, cached) {
+            self.digests.insert(id, data);
+        }
         Ok(controller.to_string())
     }
 }
@@ -438,9 +456,8 @@ fn strict_options() -> Options {
         ..Default::default()
     }
 }
-fn normalize(input: &Value, documents: &Documents) -> Result<String> {
-    let doc: RemoteDocument =
-        RemoteDocument::new(None, None, serde_json::from_value(input.clone())?);
+fn normalize(input: Value, documents: &Documents) -> Result<String> {
+    let doc: RemoteDocument = RemoteDocument::new(None, None, serde_json::from_value(input)?);
     let options = strict_options();
     let loader = Offline(documents, std::cell::Cell::new(0));
     // No I/O is possible here. Run expansion and URDNA2015 on the bounded
@@ -506,12 +523,76 @@ fn check_complexity(quads: &std::collections::BTreeSet<LexicalQuad>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nuts_core::{now, timestamp};
+    use nuts_crypto::KeyStore;
+    use nuts_pki::Pki;
+    use nuts_storage::Store;
+
+    #[tokio::test]
+    async fn cached_normalization_never_replaces_verification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (_, config) = Config::load(
+            vec![
+                "server".into(),
+                "--strictmode=false".into(),
+                "--url=https://example.org".into(),
+                format!("--datadir={}", dir.path().display()),
+            ],
+            [],
+        )
+        .await?;
+        let db = Store::memory().await?;
+        let http = Outbound::new(&config).await?;
+        let keys = KeyStore::open(&config, db.clone()).await?;
+        let vdr = Vdr::new(
+            &config,
+            db.clone(),
+            keys,
+            Pki::from_config(&config).await?,
+            http.clone(),
+        )?;
+        let (_, did) = vdr.create(Some("clinic")).await?;
+        let vcr = crate::Vcr::new(&config, db, vdr, http).await?;
+        let at = now();
+        let raw = vcr.issue(&json!({
+            "type":"NutsOrganizationCredential", "format":"ldp_vc", "issuer":did["id"],
+            "credentialSubject":{"id":did["id"],"organization":{"name":"Clinic A","city":"Delft"}},
+            "expirationDate":timestamp(at+300)?, "withStatusList2021Revocation":false
+        })).await?.raw;
+        let id = sha256(wire_json(&raw)?);
+        let digests = &vcr.contexts.digests;
+        vcr.verify_credential(&raw, at).await?;
+        let digest = digests.get(&id).unwrap();
+        vcr.verify_credential(&raw, at).await?;
+        assert!(vcr.verify_credential(&raw, at + 310).await.is_err());
+        digests.insert(id, [0; 64]);
+        assert!(vcr.verify_credential(&raw, at).await.is_err());
+        digests.insert(id, digest);
+        let mut changed = raw.clone();
+        changed["credentialSubject"]["organization"]["city"] = "Utrecht".into();
+        assert!(vcr.verify_credential(&changed, at).await.is_err());
+        assert!(!digests.contains_key(&sha256(wire_json(&changed)?)));
+
+        // Simulate an allowed remote copy with the same contents.
+        let mut remote = vcr.contexts.clone();
+        let context = Arc::make_mut(&mut remote.documents).remove(NUTS).unwrap();
+        remote.allowed = Arc::new(HashSet::from([NUTS.to_owned()]));
+        remote.remote.insert(NUTS.into(), context).await;
+        remote.digests = moka::sync::Cache::new(1);
+        remote.verify(&vcr.vdr, &raw, true).await?;
+        assert!(!remote.digests.contains_key(&id));
+
+        vcr.vdr.deactivate("clinic").await?;
+        assert!(vcr.verify_credential(&raw, at).await.is_err());
+        Ok(())
+    }
+
     #[test]
     fn matches_pinned_json_gold_nquads() {
         let d = Arc::new(embedded().unwrap());
         let proof = json!({"@context":[JWS],"@type":PROOF,"created":"2026-01-01T00:00:00Z","proofPurpose":"assertionMethod","verificationMethod":"did:web:nuts.nl#1"});
         assert_eq!(
-            normalize(&proof, &d).unwrap(),
+            normalize(proof, &d).unwrap(),
             concat!(
                 "_:c14n0 <http://purl.org/dc/terms/created> \"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
                 "_:c14n0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#JsonWebSignature2020> .\n",
@@ -522,7 +603,7 @@ mod tests {
         let mut doc = json!({"@context":[VC,NUTS],"type":["NutsOrganizationCredential","VerifiableCredential"],"id":"did:web:nuts.nl#123","credentialSubject":{"id":"did:web:nuts.nl","organization":{"city":"ABC","name":"Caresoft"}}});
         check_terms(&doc, &d, &[], 0).unwrap();
         assert_eq!(
-            normalize(&doc, &d).unwrap(),
+            normalize(doc.clone(), &d).unwrap(),
             concat!(
                 "<did:web:nuts.nl#123> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://nuts.nl/credentials/v1#NutsOrganizationCredential> .\n",
                 "<did:web:nuts.nl#123> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
