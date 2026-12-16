@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! SQL persistence for a fresh SQLite or PostgreSQL installation.
 //! Both drivers use the same schema and atomic compare-and-set operations.
+mod sqlite;
 use nuts_core::{Config, Error, Result, digest, now};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
@@ -28,37 +29,39 @@ pub struct Store {
 impl Store {
     pub async fn open(cfg: &Config) -> Result<Self> {
         let dsn = cfg.get("storage.sql.connection");
-        let default = format!("sqlite:{}", cfg.datadir().join("sqlite.db").display());
+        let limit = cfg.integer("storage.sql.maxconnections") as u32;
         if dsn.is_empty() {
-            tokio::fs::create_dir_all(cfg.datadir()).await?
+            Self::connect_pool(
+                &sqlite::default_path(&cfg.datadir()).await?,
+                limit,
+                true,
+                false,
+            )
+            .await
+        } else {
+            Self::connect(dsn, limit).await
         }
-        Self::connect(
-            if dsn.is_empty() { &default } else { dsn },
-            cfg.integer("storage.sql.maxconnections") as u32,
-        )
-        .await
     }
     pub async fn memory() -> Result<Self> {
         Self::connect("sqlite::memory:", 1).await
     }
     pub async fn connect(dsn: &str, limit: u32) -> Result<Self> {
-        sqlx::any::install_default_drivers();
-        let sqlite = dsn.starts_with("sqlite:");
-        let memory = dsn.contains(":memory:");
-        let normalized = if sqlite && !memory {
-            // Go's SQLite DSNs use sqlite:file: and _pragma query parameters.
-            let file = dsn.strip_prefix("sqlite:").unwrap_or_default();
-            let file = file.strip_prefix("file:").unwrap_or(file);
-            let name = file.split('?').next().unwrap_or_default();
-            if name.is_empty() {
-                return Err(Error::invalid("missing SQLite filename"));
-            }
-            format!("sqlite:{name}?mode=rwc")
-        } else if sqlite || dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
-            dsn.to_owned()
+        if let Some(raw) = dsn.strip_prefix("sqlite:") {
+            let (normalized, memory) = sqlite::normalize(raw).await?;
+            Self::connect_pool(&normalized, limit, true, memory).await
+        } else if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+            Self::connect_pool(dsn, limit, false, false).await
         } else {
-            return Err(Error::invalid("unsupported SQL connection scheme"));
-        };
+            Err(Error::invalid("unsupported SQL connection scheme"))
+        }
+    }
+    async fn connect_pool(
+        normalized: &str,
+        limit: u32,
+        sqlite: bool,
+        memory: bool,
+    ) -> Result<Self> {
+        sqlx::any::install_default_drivers();
         let opts = normalized
             .parse::<AnyConnectOptions>()
             .map_err(|_| Error::invalid("invalid SQL configuration"))?
@@ -324,6 +327,51 @@ mod tests {
         tx.rollback().await.unwrap();
         assert_eq!(db.get::<i64>("rollback", &key).await.unwrap(), None);
         db.migrate().await.unwrap();
+    }
+    #[tokio::test]
+    async fn sqlite_modes_and_private_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("db #1? 50% completed");
+        let dsn = sqlite::default_path(&data).await.unwrap();
+        let db = Store::connect(&dsn, 2).await.unwrap();
+        db.put("test", "key", "value").await.unwrap();
+        let file = data.join("sqlite.db");
+        assert!(file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for item in [&data, &file] {
+                assert_eq!(item.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+        db.pool.close().await;
+        let db = Store::connect(&dsn, 2).await.unwrap();
+        assert_eq!(
+            db.get::<String>("test", "key").await.unwrap().as_deref(),
+            Some("value")
+        );
+        for suffix in [
+            "mode=ro",
+            "mode=rw",
+            "mode=other",
+            "mode=memory&mode=rwc",
+            "immutable=1",
+            "unknown=1",
+        ] {
+            let file = temp.path().join("missing");
+            let url = format!("sqlite:file:{}?{suffix}", file.display());
+            assert!(Store::connect(&url, 2).await.is_err(), "{suffix}");
+            assert!(!file.exists());
+        }
+        for uri in [
+            "sqlite::memory:",
+            "sqlite:file::memory:?cache=shared",
+            "sqlite:file:test?mode=memory&cache=shared",
+        ] {
+            let db = Store::connect(uri, 4).await.unwrap();
+            assert!(db.healthy().await);
+            assert_eq!(db.pool.options().get_max_connections(), 1);
+        }
     }
     #[tokio::test]
     async fn sqlite() {

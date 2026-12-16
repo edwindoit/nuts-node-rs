@@ -72,6 +72,11 @@ async fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         })();
         drop(file);
         fs::remove_file(temp)?;
+        // Persist the directory entry before a transaction can link this key.
+        #[cfg(unix)]
+        if result.is_ok() {
+            fs::File::open(path.parent().ok_or_else(Error::internal)?)?.sync_all()?;
+        }
         match result {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(Error::conflict("key already exists"))
@@ -153,7 +158,7 @@ impl SqlBackend {
         let fs = Filesystem::new(dir).await?;
         let path = fs.0.join("sql.wrapping-key");
         if !tokio::fs::try_exists(&path).await? {
-            if sqlx::query("SELECT 1 FROM nuts_key LIMIT 1")
+            if sqlx::query("SELECT 1 FROM nuts_key UNION ALL SELECT 1 FROM nuts_kv WHERE namespace='crypto' AND name='wrapping-key' LIMIT 1")
                 .fetch_optional(db.pool())
                 .await?
                 .is_some()
@@ -175,7 +180,46 @@ impl SqlBackend {
                 .try_into()
                 .map_err(|_| Error::invalid("invalid wrapping key"))?,
         );
-        Ok(Self { db, wrapping_key })
+        let backend = Self { db, wrapping_key };
+        backend.bind_database().await?;
+        Ok(backend)
+    }
+
+    /// Check the wrapping key before accepting writes. Two processes that
+    /// start with different data directories must not silently mix keys.
+    async fn bind_database(&self) -> Result<()> {
+        const PURPOSE: &str = "nuts-node-rs/crypto/sql-wrapping-key/v1";
+        let mismatch = || Error::invalid("SQL wrapping key does not match the database");
+        let mut tx = self.db.begin().await?;
+        let probe = seal(b"", &self.wrapping_key, PURPOSE)?;
+        let result=sqlx::query("INSERT INTO nuts_kv(namespace,name,payload) VALUES('crypto','wrapping-key',$1) ON CONFLICT(namespace,name) DO NOTHING")
+            .bind(serde_json::to_string(&probe)?).execute(&mut *tx).await?;
+        if result.rows_affected() == 1 {
+            // Existing installations without the marker must prove ownership
+            // of a previously stored private key before creating it.
+            let previous: Option<(String, String)> =
+                sqlx::query_as("SELECT name,ciphertext FROM nuts_key ORDER BY name LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some((name, ciphertext)) = previous {
+                PrivateKey::from_wrapped(&ciphertext, &self.wrapping_key, &name)
+                    .map_err(|_| mismatch())?;
+            }
+        } else {
+            let record: String = sqlx::query_scalar(
+                "SELECT payload FROM nuts_kv WHERE namespace='crypto' AND name='wrapping-key'",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let sealed: String = serde_json::from_str(&record).map_err(|_| mismatch())?;
+            let clear =
+                open_sealed(&sealed, &self.wrapping_key, PURPOSE).map_err(|_| mismatch())?;
+            if !clear.is_empty() {
+                return Err(mismatch());
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -320,6 +364,57 @@ impl KeyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn wrapping_key_is_unique_across_database_users() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::memory().await.unwrap();
+        let dirs = [temp.path().join("one"), temp.path().join("two")];
+        let (one, two) = tokio::join!(
+            SqlBackend::new(db.clone(), dirs[0].clone()),
+            SqlBackend::new(db.clone(), dirs[1].clone())
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        let index = usize::from(one.is_err());
+        let backend = one.or(two).unwrap();
+        let key = PrivateKey::generate(Algorithm::Ed25519).await.unwrap();
+        backend.save("initial", &key).await.unwrap();
+        assert!(
+            SqlBackend::new(db.clone(), dirs[index].clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            SqlBackend::new(db.clone(), dirs[1 - index].clone())
+                .await
+                .is_err()
+        );
+        // Before the marker was added only the encrypted keys were available.
+        assert!(db.delete("crypto", "wrapping-key").await.unwrap());
+        assert!(
+            SqlBackend::new(db.clone(), dirs[1 - index].clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            db.get::<String>("crypto", "wrapping-key")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let recovered = SqlBackend::new(db.clone(), dirs[index].clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.load("initial").await.unwrap().public(),
+            key.public()
+        );
+        assert!(
+            db.get::<String>("crypto", "wrapping-key")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
     #[tokio::test]
     async fn key_persistence_and_revocation() {
         for sql in [false, true] {

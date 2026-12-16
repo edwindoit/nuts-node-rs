@@ -1,17 +1,21 @@
 """Restart tests use distinct temporary data directories and PostgreSQL databases."""
 from contextlib import closing, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sqlite3
+import subprocess
 import tempfile
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
-from harness import Node,tls_nodes
+from harness import Node,tls_nodes,REF
 from iam import A,organization,policy,introspect,proof
 from openid4vp import APP,USER,PENDING,get,params
 from postgres import database
-from vcr import B,claims,issue,load,verify
+from vcr import B,KIND,claims,issue,load,verify
 
 def sql(work):
     return closing(sqlite3.connect(Path(work)/"data/sqlite.db"))
@@ -70,6 +74,10 @@ def restart(backend,postgres=False):
             assert fresh["access_token"]!=token and introspect(a,fresh["access_token"])["active"]
         if backend=="sql":
             wrapping=Path(work)/"data/crypto/sql.wrapping-key"
+            original=wrapping.read_bytes()
+            wrapping.write_bytes(os.urandom(len(original)))
+            expect_startup_error(a,work,flags,"SQL wrapping key does not match the database")
+            wrapping.write_bytes(original)
             # Loss of the sidecar must not cause a new unrelated key to be generated.
             wrapping.rename(wrapping.with_suffix(".missing"))
             expect_startup_error(a,work,flags,"missing SQL wrapping key")
@@ -80,6 +88,143 @@ def restart(backend,postgres=False):
                 db.commit()
             expect_startup_error(a,work,flags,"database migration checksum mismatch")
     print("PASS  restart",backend,"PostgreSQL" if postgres else "SQLite","subject, wallet, status bits, DPoP replay, introspection")
+
+def pinned_counts(node, phase):
+    """Reuse the pinned storage checks that refer to the v6 issuer and empty registry."""
+    root=REF/"e2e-tests"
+    util=(root/"util.sh").read_text()
+    helper=re.search(r"(?ms)^function assertDiagnostic\(\) \{.*?^\}",util).group()
+    text=(root/"storage/backup-restore/run-test.sh").read_text()
+    checks=re.findall('(?m)^assertDiagnostic .*$',text)
+    expected={
+        "backed up": ["issued_credentials_count: 2"],
+        "empty": ["credential_count: 0"],
+        "restored": ["issued_credentials_count: 2","revoked_credentials_count: 1"],
+    }
+    script=['function curl() { command curl -q --noproxy "*" --max-time 5 "$@" ; }', helper]
+    for fragment in expected[phase]:
+        check=next(line for line in checks if f'"{fragment}"' in line)
+        script.append(check.replace("http://localhost:18081",node.api))
+    with tempfile.TemporaryDirectory() as work:
+        subprocess.run(["bash","-e"],cwd=work,input="\n".join(script),check=True,
+                       stdout=subprocess.PIPE,text=True,timeout=10)
+
+
+def database_copy(src, dst, postgres):
+    if postgres:
+        tools=Path(os.environ["NUTS_TEST_PG_TOOLS"])
+        image=subprocess.check_output([tools/"pg_dump","--format=custom","--no-owner","--no-privileges",
+                                       "--dbname",src],timeout=30)
+        subprocess.run([tools/"pg_restore","--exit-on-error","--single-transaction","--no-owner",
+                        "--no-privileges","--dbname",dst],input=image,timeout=30,check=True)
+    else:
+        dst.parent.mkdir(exist_ok=True,parents=True)
+        with closing(sqlite3.connect(src)) as db,closing(sqlite3.connect(dst)) as target:
+            db.backup(target)
+            assert target.execute("pragma integrity_check").fetchall()==[("ok",)]
+            assert not target.execute("pragma foreign_key_check").fetchall()
+        dst.chmod(0o600)
+
+
+def restore(backend,postgres=False):
+    a=Node("rust")
+    def flags(dsn):
+        options=["--crypto.storage="+backend]
+        if postgres:
+            options.append("--storage.sql.connection="+dsn)
+        return options
+    with tls_nodes(a),tempfile.TemporaryDirectory() as work:
+        root=Path(work)
+        source,target,empty=(root/k for k in ("source","target","empty"))
+        for directory in (source,target,empty):
+            directory.mkdir(mode=0o700)
+        def db(directory):
+            return database() if postgres else nullcontext(directory/"data/sqlite.db")
+        with db(source) as src,db(target) as dst:
+            with a.run(*flags(src),workdir=source):
+                _,doc=a.create("subject")
+                did=doc["id"]
+                valid,revoked=[issue(a,did,did,"jwt_vc") for _ in range(2)]
+                for credential in (valid,revoked):
+                    load(a,"subject",credential)
+                a.internal(B+"/issuer/vc/"+quote(claims(revoked)["jti"],safe=""),"DELETE",status=204)
+                query=B+"/issuer/vc/search?"+urlencode({"issuer":did,"credentialType":KIND})
+                expected=a.internal(query)
+                assert len(expected["verifiableCredentials"])==2
+                assert a.internal(B+"/holder/subject/vc")==[valid]
+                snapshot=a.internal("/status/diagnostics")["vcr"]
+                pinned_counts(a,"backed up")
+            # Use online-backup / pg_dump on the stopped writer and restore into a fresh DB.
+            database_copy(src,dst,postgres)
+            shutil.copytree(source/"data/crypto",target/"data/crypto")
+            with db(empty) as blank,a.run(*flags(blank),workdir=empty):
+                assert a.internal("/internal/vdr/v2/subject")=={}
+                pinned_counts(a,"empty")
+            # Make the original directory inaccessible through its old path.
+            source.rename(root/"archived")
+            with a.run(*flags(dst),workdir=target):
+                pinned_counts(a,"restored")
+                assert a.internal("/status/diagnostics")["vcr"]==snapshot
+                assert a.resolve(did)["document"]==doc
+                assert a.internal(query)==expected
+                assert a.internal(B+"/holder/subject/vc")==[valid]
+                assert a.internal(B+"/verifier/"+KIND+"/trusted")==[did]
+                verify(a,"vc",valid)
+                verify(a,"vc",revoked,False)
+                fresh=issue(a,did,did,"jwt_vc")
+                assert int(claims(fresh)["vc"]["credentialStatus"][0]["statusListIndex"])==2
+                verify(a,"vc",fresh)
+    print("PASS  backup and restore",backend,"PostgreSQL" if postgres else "SQLite",
+          "issuer counts, exact documents, key, trust and revocation")
+
+
+def replicas(postgres):
+    primary,replica,client=Node("rust"),Node("rust"),Node("rust")
+    with tls_nodes(primary,replica,client), tempfile.TemporaryDirectory() as work, \
+            (database() if postgres else nullcontext()) as dsn:
+        # Share the database, wrapping key and public URL across two processes.
+        # All calls to the external issuer go through the first node.
+        replica.identity=primary.identity
+        flags=["--crypto.storage=sql","--datadir="+str(Path(work)/"data")]
+        if dsn:
+            flags+=["--storage.sql.connection="+dsn]
+        with primary.run(*flags,prepare=policy),replica.run(*flags,prepare=policy),client.run(), \
+                ThreadPoolExecutor(max_workers=12) as pool:
+            nodes=[primary,replica]*12
+            subject="/internal/vdr/v2/subject"
+            def create(n):
+                return n.internal(subject,"POST",{"subject":"as"},status=None,raw=True)[0]
+            creations=list(pool.map(create,nodes))
+            assert creations.count(200)==1 and creations.count(409)==23
+            did=primary.internal(subject+"/as")[0]
+            assert replica.internal(subject+"/as")==[did]
+            def make(n):
+                return issue(n,did,did,"jwt_vc")
+            creds=list(pool.map(make,nodes))
+            indexes=[int(claims(v)["vc"]["credentialStatus"][0]["statusListIndex"]) for v in creds]
+            assert sorted(indexes)==list(range(24))
+            for n in nodes[:2]:
+                verify(n,"vc",creds[0])
+            first=quote(claims(creds[0])["jti"],safe="")
+            def revoke(n):
+                return n.internal(B+"/issuer/vc/"+first,"DELETE",status=None,raw=True)[0]
+            results=list(pool.map(revoke,nodes))
+            assert results.count(204)==1 and results.count(409)==23
+            for n in nodes[:2]:
+                verify(n,"vc",creds[0],False)
+            organization(client,"app")
+            req={"authorization_server":primary.identity+"/oauth2/as","scope":"jwt"}
+            response=client.internal(A+"app/request-service-access-token","POST",req)
+            token=response["access_token"]
+            projected=introspect(replica,token)
+            assert projected["active"] and introspect(primary,token)==projected
+            signed=proof(client,response,projected["cnf"]["jkt"])
+            def validate(n):
+                return n.internal(A+"dpop/validate","POST",signed)["valid"]
+            assert sum(pool.map(validate,nodes))==1
+    print("PASS  two processes sharing", "PostgreSQL" if postgres else "SQLite",
+          "subject, 24 status positions, one revocation and one DPoP consumption")
+
 
 def browser():
     a,b=Node("rust"),Node("rust")
@@ -123,6 +268,12 @@ def browser():
 if __name__=="__main__":
     restart("fs")
     restart("sql")
+    restore("fs")
+    restore("sql")
+    replicas(False)
     if os.getenv("NUTS_TEST_DATABASE") and os.getenv("NUTS_TEST_PG_TOOLS"):
         restart("sql",True)
+        restore("fs",True)
+        restore("sql",True)
+        replicas(True)
     browser()

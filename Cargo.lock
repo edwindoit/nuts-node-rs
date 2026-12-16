@@ -2543,12 +2543,14 @@ name = "nuts-storage"
 version = "6.2.23"
 dependencies = [
  "nuts-core",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sqlx",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
