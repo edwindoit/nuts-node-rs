@@ -33,7 +33,7 @@ impl Vcr {
     pub async fn new(config: &Config, db: Store, vdr: Vdr, http: Outbound) -> Result<Self> {
         let contexts = ld::Contexts::load(config, http.clone()).await?;
         Ok(Self {
-            issuance: Arc::new(openid4vci::Issuance::load(config).await?),
+            issuance: Arc::new(openid4vci::Issuance::load(config, &vdr, &http).await?),
             db,
             vdr,
             http,

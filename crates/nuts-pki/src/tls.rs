@@ -1,5 +1,5 @@
 use crate::Pki;
-use nuts_core::{Config, Error, Result};
+use nuts_core::{Config, Error, Outbound, Result};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
@@ -101,20 +101,64 @@ impl ServerCertVerifier for CheckedServer {
     }
 }
 impl Pki {
+    /// General HTTP requests must never offer the node's private TLS identity.
     pub async fn tls(&self, cfg: &Config) -> Result<ClientConfig> {
+        Ok(self.build_tls(cfg, false).await?.0)
+    }
+    /// The tag configures mTLS specifically for node-to-node issuance.
+    /// The returned origins come from the local leaf, never from a peer.
+    pub async fn credential_client(
+        &self,
+        cfg: &Config,
+        default: &Outbound,
+    ) -> Result<(Outbound, Vec<String>)> {
+        if cfg.get("tls.certfile").is_empty() {
+            return Ok((default.clone(), vec![]));
+        }
+        let (tls, hosts) = self.build_tls(cfg, true).await?;
+        let client = Outbound::with_tls(cfg, Some(tls)).await?;
+        let mut origins = Vec::new();
+        for host in hosts {
+            if host.is_empty()
+                || host.len() > 255
+                || host
+                    .bytes()
+                    .any(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'.' | b'-' | b':'))
+            {
+                continue;
+            }
+            let base = format!("https://{host}");
+            if client.validate(&base).is_ok() && !origins.contains(&base) {
+                origins.push(base);
+                if origins.len() == 16 {
+                    break;
+                }
+            }
+        }
+        Ok((client, origins))
+    }
+    async fn build_tls(&self, cfg: &Config, identity: bool) -> Result<(ClientConfig, Vec<String>)> {
+        let mut names = Vec::new();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut roots = if identity {
+            RootCertStore::empty()
+        } else {
+            RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+        };
         let mut extra_roots = Vec::new();
         let path = cfg.get("tls.truststorefile");
         if !path.is_empty()
             && (path != "./config/ssl/truststore.pem" || tokio::fs::try_exists(path).await?)
         {
-            let data = tokio::fs::read(path).await?;
+            let data = Zeroizing::new(tokio::fs::read(path).await?);
             for cert in CertificateDer::pem_slice_iter(&data) {
                 let cert = cert.map_err(|_| Error::invalid("invalid trust store"))?;
                 extra_roots.push(cert.clone().into_owned());
                 roots.add(cert).map_err(|_| Error::invalid("invalid CA"))?;
             }
+        }
+        if roots.is_empty() {
+            return Err(Error::invalid("client TLS identity requires a trust store"));
         }
         let standard =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
@@ -131,13 +175,29 @@ impl Pki {
                 extra_roots,
                 pki: self.clone(),
             }));
-        let mut client = if cfg.get("tls.certfile").is_empty() {
+        let mut client = if !identity {
             builder.with_no_client_auth()
         } else {
-            let pem = tokio::fs::read(cfg.get("tls.certfile")).await?;
+            let pem = Zeroizing::new(tokio::fs::read(cfg.get("tls.certfile")).await?);
             let chain = CertificateDer::pem_slice_iter(&pem)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|_| Error::invalid("invalid TLS certificates"))?;
+            let leaf = super::parse(chain.first().ok_or_else(super::bad)?)?;
+            if let Some(ext) = leaf.subject_alternative_name().map_err(|_| super::bad())? {
+                for name in &ext.value.general_names {
+                    if let x509_parser::prelude::GeneralName::DNSName(dns) = name {
+                        names.push((*dns).to_string());
+                    }
+                }
+            }
+            if let Some(cn) = leaf
+                .subject()
+                .iter_common_name()
+                .next()
+                .and_then(|a| a.as_str().ok())
+            {
+                names.push(cn.to_owned())
+            }
             let key = Zeroizing::new(tokio::fs::read(cfg.get("tls.certkeyfile")).await?);
             let key = PrivateKeyDer::from_pem_slice(&key)
                 .map_err(|_| Error::invalid("invalid TLS private key"))?;
@@ -148,6 +208,6 @@ impl Pki {
         // A resumed session skips certificate verification. Check the current
         // denylist and revocation state on every new connection.
         client.resumption = rustls::client::Resumption::disabled();
-        Ok(client)
+        Ok((client, names))
     }
 }

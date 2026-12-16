@@ -17,7 +17,7 @@ Credential proofs use JWT or JsonWebSignature2020 with JSON-LD expansion, URDNA2
 
 Local issuer, wallet and distributed registry views are separate. The registry search covers compact property names, exact, existence and prefix matches. Equivalent keys from a different JSON-LD vocabulary are not rewritten. Presentation Exchange compiles property paths, indexes, wildcards, pattern captures, enum and value types, holder constraints and nested submission groups. It rejects unsupported predicates, selective disclosure and unsafe regex features. Submission maps resolve against one authenticated presentation per wallet owner.
 
-OpenID4VCI uses the DID's `node-http-services-baseurl` service. There is no certificate-derived identifier fallback. Metadata advertises web binding and the actual Nuts context in place of the two historical did:nuts templates. Upstream starts automatic offers only when publishing to the legacy network. The Rust library and the `offer` example start them explicitly without adding an HTTP operation. The Go test driver calls the pinned public OfferCredential method over stdin on its own server. Both use the normal public token, proof and credential handlers. Authorization credentials go to the registry. Organization credentials also go to the wallet.
+OpenID4VCI uses the DID's `node-http-services-baseurl` service. References may follow up to five documents. If a local service is missing, the resolver probes the configured client certificate DNS names and common name over mutual TLS. Probe results expire after a minute and are isolated by DID. This avoids reusing the first tenant's identifier. Only the OpenID4VCI node-to-node client presents the client certificate, with trust restricted to the configured store. Other requests use anonymous TLS. Metadata advertises web binding and the actual Nuts context in place of the two historical did:nuts templates. Upstream starts automatic offers only when publishing to the legacy network. The Rust library and the `offer` example start them explicitly without adding an HTTP operation. The Go test driver calls the pinned public OfferCredential method over stdin on its own server. Both use the normal public token, proof and credential handlers. Authorization credentials go to the registry. Organization credentials also go to the wallet.
 
 Discovery signs JWT presentations, including a self-attested registration credential when selected by the service definition. Servers reject replay even after a replacement. They serve deltas up to 10 MiB per page. Clients authenticate the complete page before updating the database. A failed page keeps the previous cursor for retry. A change of seed causes a full reload. Renewal is scheduled at 45% of the actual presentation lifetime. The client shortens the lifetime to respect the earliest credential expiry. A zero interval disables polling. Positive intervals have a 50 ms lower bound. Search binds up to 32 filters against one credential, treats SQL wildcard characters as literals and limits output to 20 MiB.
 
@@ -145,13 +145,13 @@ W3C trace context is extracted on inbound requests. The client propagates tracep
 
 | Method and path | Operation | Coverage |
 |---|---|---|
-| `GET /n2n/identity/{did}/.well-known/openid-credential-wallet` | getOAuth2ClientMetadata | Pre-authorized ldp_vc, web service binding |
-| `GET /n2n/identity/{did}/.well-known/oauth-authorization-server` | getOIDCProviderMetadata | Pre-authorized ldp_vc, web service binding |
-| `GET /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadata | Pre-authorized ldp_vc, web service binding |
-| `HEAD /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadataHeaders | Pre-authorized ldp_vc, web service binding |
-| `POST /n2n/identity/{did}/token` | requestAccessToken | Pre-authorized ldp_vc, web service binding |
-| `POST /n2n/identity/{did}/openid4vci/credential` | requestCredential | Pre-authorized ldp_vc, web service binding |
-| `GET /n2n/identity/{did}/openid4vci/credential_offer` | handleCredentialOffer | Pre-authorized ldp_vc, web service binding |
+| `GET /n2n/identity/{did}/.well-known/openid-credential-wallet` | getOAuth2ClientMetadata | Pre-authorized ldp_vc, web service and local TLS binding |
+| `GET /n2n/identity/{did}/.well-known/oauth-authorization-server` | getOIDCProviderMetadata | Pre-authorized ldp_vc, web service and local TLS binding |
+| `GET /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadata | Pre-authorized ldp_vc, web service and local TLS binding |
+| `HEAD /n2n/identity/{did}/.well-known/openid-credential-issuer` | getOpenID4VCIIssuerMetadataHeaders | Pre-authorized ldp_vc, web service and local TLS binding |
+| `POST /n2n/identity/{did}/token` | requestAccessToken | Pre-authorized ldp_vc, web service and local TLS binding |
+| `POST /n2n/identity/{did}/openid4vci/credential` | requestCredential | Pre-authorized ldp_vc, web service and local TLS binding |
+| `GET /n2n/identity/{did}/openid4vci/credential_offer` | handleCredentialOffer | Pre-authorized ldp_vc, web service and local TLS binding |
 
 ### `vcr/vcr_v2.yaml`
 
@@ -301,11 +301,11 @@ Includes YAML-only engine options. CLI uses dotted names. The environment prefix
 | `storage.sql.rdsiam.region` | Omitted cloud IAM |
 | `storage.sql.rdsiam.tokenrefreshinterval` | Omitted cloud IAM |
 | `strictmode` | Implemented |
-| `tls.certfile` | Outbound rustls |
+| `tls.certfile` | Outbound rustls and isolated OpenID4VCI client identity |
 | `tls.certheader` | Excluded gRPC |
-| `tls.certkeyfile` | Outbound rustls |
+| `tls.certkeyfile` | Outbound rustls and isolated OpenID4VCI client identity |
 | `tls.offload` | Excluded gRPC |
-| `tls.truststorefile` | Outbound rustls |
+| `tls.truststorefile` | Outbound rustls and isolated OpenID4VCI client identity |
 | `tracing.endpoint` | OTLP HTTP traces |
 | `tracing.insecure` | OTLP HTTP traces |
 | `tracing.servicename` | OTLP HTTP traces |

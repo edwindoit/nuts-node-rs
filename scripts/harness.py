@@ -118,11 +118,13 @@ class Node:
         return self.internal("/internal/vdr/v2/did/"+quote(did,safe="%:"))
 
 @contextmanager
-def tls_nodes(*nodes):
+def tls_nodes(*nodes,mutual=False):
     """Expose just these test nodes behind an isolated HTTPS reverse proxy."""
     with tempfile.TemporaryDirectory(prefix="nuts-tls-") as tmp:
         ca = Path(tmp)/"ca.pem"
-        with subprocess.Popen([TOOLS/"tlsproxy",ca,*[str(n.pub_port) for n in nodes]],stdout=subprocess.PIPE,text=True) as proxy:
+        environment={**os.environ,"NUTS_TEST_MTLS":"1" if mutual else "0"}
+        with subprocess.Popen([TOOLS/"tlsproxy",ca,*[str(n.pub_port) for n in nodes]],stdout=subprocess.PIPE,
+                              text=True,env=environment) as proxy:
             try:
                 ports=json.loads(proxy.stdout.readline())
                 for n,p in zip(nodes,ports,strict=True):

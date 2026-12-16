@@ -27,6 +27,8 @@ def provision(n):
 def rust_offer(mode,node,workdir,cid):
     cmd=[str(RUST.parent/"examples"/"offer"),mode,cid,"--strictmode=false","--url="+node.identity,
          "--tls.truststorefile="+str(node.ca)]
+    if getattr(node,"mutual",False):
+        cmd.extend(identity_flags(node))
     return subprocess.check_output(cmd,cwd=workdir,text=True,timeout=30)
 
 def sign(holder,issuer,nonce):
@@ -84,7 +86,60 @@ def deliver(sender,receiver,directory,organization=False):
     assert (vc in receiver.internal(B+"/holder/site/vc"))==organization
     print("PASS ",sender.kind,"->",receiver.kind,"OpenID4VCI offer, proof and",'wallet' if organization else 'registry')
 
+def identity_flags(node):
+    return ["--tls.certfile="+str(node.ca)+".client","--tls.certkeyfile="+str(node.ca)+".key"]
+
+def fallback(kind):
+    n=Node(kind)
+    with tls_nodes(n,mutual=True):
+        base=n.identity
+        # The Go self-probe sends raw colons. A DID containing an escaped
+        # port is not decoded by Echo in that form. Use a host-only DID here.
+        n.identity="https://localhost"
+        with n.run(*identity_flags(n),"--tls.truststorefile="+str(n.ca)):
+            for name in (["one","two"] if kind=="rust" else ["one"]):
+                did=n.create(name)[1]["id"]
+                path="/n2n/identity/"+quote(did,safe="")+"/.well-known/openid-credential-issuer"
+                for _ in range(2):
+                    assert n.public(path)["credential_issuer"]==base+"/n2n/identity/"+did
+    print("PASS  local certificate identifier probe with mTLS",kind)
+
+def references(kind):
+    n=Node(kind)
+    with tls_nodes(n),n.run():
+        a,b=[n.create(name)[1]["id"] for name in ["a","b"]]
+        def add(subject,kind,value):
+            n.internal("/internal/vdr/v2/subject/"+subject+"/service","POST",{"type":kind,"serviceEndpoint":value})
+        add("b","shared",n.identity)
+        add("a",SERVICE,b+"/serviceEndpoint?type=shared")
+        def path(did):
+            return "/n2n/identity/"+quote(did,safe="")+"/.well-known/openid-credential-issuer"
+        reply=n.public(path(a))
+        assert reply["credential_issuer"]==n.identity+"/n2n/identity/"+a.replace("%","%25")
+        if kind=="rust":
+            c=n.create("c")[1]["id"]
+            add("c",SERVICE,c+"/serviceEndpoint?type="+SERVICE)
+            n.public(path(c),status=404)
+            d=n.create("d")[1]["id"]
+            add("d",SERVICE,b+"/serviceEndpoint?type=shared&type=shared")
+            n.public(path(d),status=404)
+    print("PASS  DID service reference",kind)
+
+def mutual():
+    a,b=Node("rust"),Node("rust")
+    a.mutual=True
+    with tempfile.TemporaryDirectory() as d,tls_nodes(a,b,mutual=True),a.run(*identity_flags(a),workdir=d),b.run(*identity_flags(b)):
+        provision(a)
+        provision(b)
+        deliver(a,b,d,True)
+        assert a.resolve(b.did)["document"]["id"]==b.did
+    print("PASS  required mTLS on issuance and anonymous HTTPS for DID resolution")
+
 def main():
+    for kind in ("go","rust"):
+        fallback(kind)
+        references(kind)
+    mutual()
     g,r=Node("go"),Node("rust")
     with tempfile.TemporaryDirectory() as d,tls_nodes(g,r),r.run(workdir=d),g.run(
             "--tls.certfile="+str(g.ca)+".client","--tls.certkeyfile="+str(g.ca)+".key",

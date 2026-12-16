@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use nuts_core::{Config, Error, Result, digest, field, now, random_token, secret_eq, values};
+use nuts_core::{
+    Config, Error, Outbound, Result, digest, field, now, random_token, secret_eq, values,
+};
 use nuts_crypto::{Compact, audience, check_times, strict_json};
 use percent_encoding::percent_decode_str;
 use reqwest::Method;
@@ -31,12 +33,15 @@ pub(crate) struct Issuance {
     timeout: Duration,
     enabled: bool,
     supported: Vec<Value>,
+    http: Outbound,
+    origins: Vec<String>,
+    probes: moka::future::Cache<String, Option<String>>,
 }
 fn invalid() -> Error {
     Error::invalid("invalid credential offer or issuer metadata")
 }
 impl Issuance {
-    pub async fn load(cfg: &Config) -> Result<Self> {
+    pub async fn load(cfg: &Config, vdr: &nuts_vdr::Vdr, public: &Outbound) -> Result<Self> {
         let mut supported = Vec::new();
         // Keep the two built-in templates. Advertise the native binding
         // method and the context the node actually uses for web issuance.
@@ -71,7 +76,14 @@ impl Issuance {
                 supported.push(def);
             }
         }
+        let (http, origins) = vdr.pki().credential_client(cfg, public).await?;
         Ok(Self {
+            http,
+            origins,
+            probes: moka::future::Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
             enabled,
             timeout: cfg.duration("vcr.openid4vci.timeout")?,
             supported,
@@ -193,27 +205,60 @@ impl Vcr {
         if local {
             self.vdr.subject_for(did).await?;
         }
-        let resolved = self.vdr.resolve(did, None).await?;
-        let mut services = values(&resolved.document["service"])
-            .iter()
-            .filter(|s| s["type"] == SERVICE);
-        let service = services.next().ok_or_else(invalid)?;
-        if services.next().is_some() {
-            return Err(invalid());
-        }
-        let base = field(service, "serviceEndpoint")?;
+        let Some(base) = self.vdr.service_url(did, SERVICE).await? else {
+            if !local || self.issuance.origins.is_empty() {
+                return Err(invalid());
+            }
+            // The tag probes a local TLS certificate only after a DID service
+            // lookup misses. Bound both successful and negative probes by DID.
+            return self
+                .issuance
+                .probes
+                .get_with_by_ref(did, self.probe_identifier(did))
+                .await
+                .ok_or_else(invalid);
+        };
+        let base = base.as_str();
         let parsed = self.http.validate(base)?;
         if parsed.query().is_some() || base.len() > 2048 {
             return Err(invalid());
         }
         Ok(identifier(base, did))
     }
+    async fn probe_identifier(&self, did: &str) -> Option<String> {
+        let probe = async {
+            for origin in &self.issuance.origins {
+                let id = identifier(origin, did);
+                let endpoint = transport_url(&format!("{id}{ISSUER}")).ok()?;
+                let Ok(request) = self.issuance.http.request(Method::HEAD, &endpoint) else {
+                    continue;
+                };
+                let Ok(reply) = self.issuance.http.send(request).await else {
+                    continue;
+                };
+                if reply.status == StatusCode::OK
+                    && reply
+                        .headers
+                        .get(header::CONTENT_TYPE)
+                        .is_some_and(|v| v == "application/json")
+                {
+                    return Some(id);
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .ok()
+            .flatten()
+    }
     async fn vci_get(&self, url: &str) -> Result<Value> {
         let req = self
+            .issuance
             .http
             .request(Method::GET, &transport_url(url)?)?
             .timeout(self.issuance.timeout);
-        let reply = self.http.send(req).await?.success()?;
+        let reply = self.issuance.http.send(req).await?.success()?;
         strict_json(&reply.body)
     }
     /// The web-only issuer does not publish to the legacy network.
@@ -252,11 +297,12 @@ impl Vcr {
         }
         let offer = self.create_offer(credential_id).await?;
         let req = self
+            .issuance
             .http
             .request(Method::GET, &transport_url(endpoint)?)?
             .timeout(self.issuance.timeout)
             .query(&[("credential_offer", serde_json::to_string(&offer)?)]);
-        let res = self.http.send(req).await?.success()?;
+        let res = self.issuance.http.send(req).await?.success()?;
         if strict_json(&res.body)?["status"] != "credential_received" {
             return Err(invalid());
         }
@@ -293,11 +339,12 @@ impl Vcr {
             return Err(invalid());
         }
         let req = self
+            .issuance
             .http
             .request(Method::POST, &transport_url(token_url)?)?
             .timeout(self.issuance.timeout)
             .form(&[("grant_type", GRANT), ("pre-authorized_code", code)]);
-        let response = self.http.send(req).await?.success()?;
+        let response = self.issuance.http.send(req).await?.success()?;
         let token = strict_json(&response.body)?;
         let bearer = field(&token, "access_token")?;
         let nonce = field(&token, "c_nonce")?;
@@ -310,12 +357,13 @@ impl Vcr {
         )?;
         let body = json!({"format":"ldp_vc","credential_definition":def,"proof":{"proof_type":"jwt","jwt":jwt}});
         let req = self
+            .issuance
             .http
             .request(Method::POST, &transport_url(credential_url)?)?
             .timeout(self.issuance.timeout)
             .bearer_auth(bearer)
             .json(&body);
-        let response = self.http.send(req).await?.success()?;
+        let response = self.issuance.http.send(req).await?.success()?;
         let reply = strict_json(&response.body)?;
         let raw = &reply["credential"];
         if reply["format"] != "ldp_vc" || raw["issuer"] != did || !matches_definition(raw, def) {

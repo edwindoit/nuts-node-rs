@@ -3,6 +3,7 @@
 mod api;
 mod local;
 mod methods;
+mod service;
 mod x509;
 
 pub use methods::{did_web, web_url};
@@ -94,6 +95,9 @@ impl Vdr {
             root: did_web(cfg.url())?,
             cache,
         })
+    }
+    pub fn pki(&self) -> &Pki {
+        &self.pki
     }
     pub fn root_did(&self) -> &str {
         &self.root

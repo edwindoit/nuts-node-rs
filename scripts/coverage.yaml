@@ -7,7 +7,7 @@ api:
   crypto/v1.yaml: Implemented
   vcr/vcr_v2.yaml: Implemented, web credentials
   vcr/vcr_v2.yaml#searchVCs: Distributed registry, compact contexts
-  vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service binding
+  vcr/openid4vci_v0.yaml: Pre-authorized ldp_vc, web service and local TLS binding
   auth/iam.partial.yaml#statusList: Signed StatusList2021
   auth/iam.partial.yaml#OAuthAuthorizationServerMetadata: Implemented
   auth/iam.partial.yaml#OpenIDConfiguration: Signed entity statement
@@ -58,7 +58,7 @@ config:
   storage.sql.rdsiam: Omitted cloud IAM
   storage.session: SQL sessions only
   storage.redis: SQL only
-  tls: Outbound rustls
+  tls: Outbound rustls and isolated OpenID4VCI client identity
   tls.offload: Excluded gRPC
   tls.certheader: Excluded gRPC
   tracing: OTLP HTTP traces
