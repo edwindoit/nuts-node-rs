@@ -106,7 +106,7 @@ def validate(data):
     check_run(ab["build"], ["r1", "fat", *ALLOCATORS])
     check_run(ab["paths"], ["base", "ld", "shared", "grouped", "simd"])
     check_run(ab["allocators"], ALLOCATORS)
-    check_run(ab["pgo"], ["plain", "pgo"])
+    check_run(ab["pgo"], ["plain", "serde", "pgo"])
     for key in ("paths", "allocators", "pgo"):
         assert len(set(ab[key]["sha256"].values())) == len(ab[key]["runs"])
     for run in ab.values():
@@ -118,6 +118,8 @@ def validate(data):
     assert ab["build"]["sha256"]["mimalloc"] == ab["paths"]["sha256"]["base"]
     assert ab["paths"]["sha256"]["simd"] == ab["allocators"]["sha256"]["mimalloc"]
     assert ab["allocators"]["sha256"][data["allocator"]] == ab["pgo"]["sha256"]["plain"]
+    if data["allocator"] == "mimalloc":
+        assert ab["paths"]["sha256"]["grouped"] == ab["pgo"]["sha256"]["serde"]
     assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
     training = data["pgo_training"]
     assert re.fullmatch(r"[a-f0-9]{64}", training["profile_sha256"])
@@ -170,9 +172,10 @@ def ablations(data):
         ("JSON-LD digest reuse", "paths", "base", "ld"),
         ("Shared router state", "paths", "ld", "shared"),
         ("SQLite group commit", "paths", "shared", "grouped"),
-        ("SIMD encoding", "paths", "grouped", "simd"),
+        ("SIMD encoding on mimalloc", "paths", "grouped", "simd"),
         ("mimalloc after code changes", "allocators", "native", "mimalloc"),
         ("jemalloc after code changes", "allocators", "native", "jemalloc"),
+        ("SIMD encoding recheck", "pgo", "serde", "plain"),
         ("PGO", "pgo", "plain", "pgo"),
     ]:
         ratios = [metric(ab[run], after, op)/metric(ab[run], before, op) for op in OPERATIONS]
@@ -226,7 +229,7 @@ def report(data):
     if run["cpu"] == "Apple M1 Pro" and "rustc 1.100.1" in run["rust_version"]:
         out += ["On this Apple M1 Pro, rustc emitted the same LLVM CPU name (`apple-m1`) and target features for the portable target and `-C target-cpu=native`. Both already expose NEON, AES, SHA-2 and LSE atomics. The native run shows no clear extra gain.", ""]
     out += [
-        "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes accumulate on mimalloc. A second allocator run checks whether the choice still holds after digest reuse. PGO compares the final code with and without profile feedback.",
+        "The first step bundles fat LTO, one code generation unit, abort on panic and symbol stripping at optimization level 3. Native CPU follows. Each allocator is compared with native system allocation. The code changes accumulate on mimalloc. A second allocator run checks whether the choice still holds after digest reuse. The SIMD recheck uses the release allocator and reverses the initial server order. PGO compares the final code with and without profile feedback.",
         "", "### Allocators", "",
         f"Turbo uses **{winner}**. Each request cell gives requests per second and p99 in microseconds. The two memory columns use MiB.", ""]
     rows = []

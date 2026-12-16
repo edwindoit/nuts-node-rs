@@ -119,17 +119,25 @@ allocator_comparison() {
 final_comparison() {
     inputs=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha256"])' "$out/paths.json")
     check_source "$inputs"
+    # Repeat the encoder comparison beside the PGO control, using the
+    # selected allocator and reversing the order of the first comparison.
+    if [[ $base == mimalloc ]]; then
+        cp "$bin/grouped" "$bin/late-serde"
+    else
+        NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/late-serde" scripts/build-turbo.sh
+    fi
     export NUTS_SIMD_JSON=1
     scripts/build-pgo.sh
     check_source "$inputs"
     turbo="$CARGO_TARGET_DIR/turbo/bin/nuts-node"
-    check_binaries "$bin/late-$base" "$turbo"
+    check_binaries "$bin/late-$base" "$bin/late-serde" "$turbo"
     profile=$(cat "$CARGO_TARGET_DIR/turbo/profile-path")
     cp "${profile%.profdata}.training.json" "$out/training.json"
     basename "$profile" .profdata >"$out/profile.sha256"
     NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh bench
     python3 scripts/bench_report.py --save-criterion "$out/criterion-r2.json" --simd
-    python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/late-$base" --rust "pgo=$turbo"
+    python3 scripts/benchmark.py --no-go --out "$out/pgo.json" \
+        --rust "plain=$bin/late-$base" --rust "serde=$bin/late-serde" --rust "pgo=$turbo"
     python3 scripts/benchmark.py --out "$out/http.json" --rust "r1=$bin/r1" --rust "r2=$turbo"
     python3 scripts/bench_distinct.py --r1 "$bin/r1" --r2 "$turbo" --out "$out/distinct.json"
     python3 scripts/benchmark.py --no-go --only s2s --connections 1 --out "$out/serial.json" \
