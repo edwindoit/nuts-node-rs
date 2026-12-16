@@ -79,18 +79,19 @@ def collect(folder, allocator):
         ).strip(),
         "allocator": allocator,
         "ablation": {name: read(folder/f"{name}.json") for name in ("build", "paths", "allocators", "pgo")},
+        "controls": {name: read(folder/f"{name}.json") for name in ("distinct", "serial")},
         "go_benchmarks": go_benchmarks(folder/"go.txt"),
         "criterion_ns": {key: read(folder/f"criterion-{key}.json") for key in ("r1", "r2")},
     }
 
 
-def check_run(run, labels):
+def check_run(run, labels, connections=12, operations=OPERATIONS):
     assert set(run["runs"]) == set(run["startup"]) == set(run["sha256"]) == set(labels)
-    assert (run["connections"], run["warmup_ms"], run["measure_ms"]) == (12, 1000, 5000)
+    assert (run["connections"], run["warmup_ms"], run["measure_ms"]) == (connections, 1000, 5000)
     for label in labels:
         assert len(run["runs"][label]) == 5 and len(run["startup"][label]) == 21
         for trial in run["runs"][label]:
-            assert set(trial) == set(OPERATIONS)
+            assert set(trial) == set(operations)
             for s in trial.values():
                 assert 0 < s["p50_us"] <= s["p99_us"] < 1_000_000 and s["count"] > 0
                 assert s["seconds"] >= run["measure_ms"]/1000
@@ -104,6 +105,8 @@ def validate(data):
     check_run(ab["paths"], ["base", "ld", "shared", "grouped", "simd"])
     check_run(ab["allocators"], ALLOCATORS)
     check_run(ab["pgo"], ["plain", "pgo"])
+    for key in ("paths", "allocators", "pgo"):
+        assert len(set(ab[key]["sha256"].values())) == len(ab[key]["runs"])
     for run in ab.values():
         for key in ("spec", "go_commit", "rust_version", "go_version", "cpu", "platform", "logical_cpu", "memory_bytes"):
             assert run[key] == http[key], key
@@ -114,6 +117,19 @@ def validate(data):
     assert ab["paths"]["sha256"]["simd"] == ab["allocators"]["sha256"]["mimalloc"]
     assert ab["allocators"]["sha256"][data["allocator"]] == ab["pgo"]["sha256"]["plain"]
     assert ab["pgo"]["sha256"]["pgo"] == http["sha256"]["r2"]
+    distinct, serial = data["controls"]["distinct"], data["controls"]["serial"]
+    assert distinct["source_sha256"] == serial["source_sha256"] == http["source_sha256"]
+    assert distinct["sha256"] == http["sha256"] and distinct["connections"] == 1
+    for k in SERVERS:
+        assert len(distinct["runs"][k]) == 5
+        for sample in distinct["runs"][k]:
+            for name in ("first", "repeat"):
+                s = sample[name]
+                assert s["count"] == 512 and 0 < s["p50_us"] <= s["p99_us"]
+                assert math.isclose(s["rps"], s["count"]/s["seconds"])
+    check_run(serial, ["shared", "grouped"], 1, ["s2s"])
+    for name in ("shared", "grouped"):
+        assert serial["sha256"][name] == ab["paths"]["sha256"][name]
     for release in ("r1", "r2"):
         for case in CASES:
             assert data["criterion_ns"][release][case]["point_estimate"] > 0
@@ -248,6 +264,17 @@ def report(data):
             spans.append(f"{min(rates):,.0f}–{max(rates):,.0f}")
         rows.append([title, *spans])
     out += table(["Request", "Go", "R1", "R2"], rows)
+    distinct, serial = data["controls"]["distinct"], data["controls"]["serial"]
+    out += [
+        "## One-connection controls", "",
+        "Each server issued 544 distinct JSON-LD credentials without a status list and restarted to clear memory. A Python client warmed up with 32 other credentials and verified the remaining 512 twice in the same order on one persistent connection. The table gives medians of five trials. Client overhead and concurrency differ from the main run.", ""]
+    rows = []
+    for k, title in SERVERS.items():
+        rows.append([title, *(f"{metric(distinct,k,step,m):,.0f}" for step in ("first", "repeat")
+                            for m in ("rps", "p50_us", "p99_us"))])
+    out += table(["Server", "Distinct req/s", "p50 µs", "p99 µs", "Repeat req/s", "p50 µs", "p99 µs"], rows)
+    before, after = (metric(serial, k, "s2s") for k in ("shared", "grouped"))
+    out += [f"With one Go client connection, fresh service tokens moved from {before:,.0f} to {after:,.0f} req/s ({after/before-1:+.1%}) when group commit was enabled. This isolates the cost when no other request is queued. The 12-connection effect is in the ablation table.", ""]
     out += [
         "## Method and limits", "",
         f"- {run['cpu']}, {run['logical_cpu']} logical CPUs, {run['memory_bytes']/2**30:.0f} GiB RAM. {run['platform']}. `{run['go_version']}`. `{run['rust_version']}`.",

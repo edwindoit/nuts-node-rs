@@ -28,6 +28,21 @@ snapshot() {
     git archive "$2" | tar -xf - -C "$work/$1"
 }
 
+# An archived source tree can have older file times than an artifact from
+# another revision of the same workspace. Never share targets across them.
+check_binaries() {
+    python3 - "$@" <<'PY'
+import hashlib,sys
+seen={}
+for path in sys.argv[1:]:
+    with open(path, "rb") as binary:
+        digest=hashlib.file_digest(binary,"sha256").hexdigest()
+    if digest in seen:
+        raise SystemExit(f"Duplicate variants: {path} and {seen[digest]}")
+    seen[digest]=path
+PY
+}
+
 source_digest() {
     PYTHONPATH=scripts python3 -c 'from benchmark import source_digest; print(source_digest())'
 }
@@ -41,14 +56,16 @@ build_comparison() {
     scripts/oracle.sh
     snapshot r1 v6.2.23-r1
     (
+        export CARGO_TARGET_DIR="$work/target-r1"
         cd "$work/r1"
         cargo build --locked --release -p nuts-node
         cp "$CARGO_TARGET_DIR/release/nuts-node" "$bin/r1"
         cargo bench --locked -p nuts-auth --bench hot_paths -- --noplot
     )
-    python3 scripts/bench_report.py --save-criterion "$out/criterion-r1.json"
+    CARGO_TARGET_DIR="$work/target-r1" python3 scripts/bench_report.py --save-criterion "$out/criterion-r1.json"
     snapshot profile 2baad01ed6f6
     (
+        export CARGO_TARGET_DIR="$work/target-profile"
         cd "$work/profile"
         for variant in fat native mimalloc jemalloc; do
             features=""
@@ -73,11 +90,14 @@ path_comparison() (
     snapshot ld a81a08dedcd2
     snapshot shared 9ebc585be3a5
     for variant in ld shared; do
-        NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/$variant" "$work/$variant/scripts/build-turbo.sh"
+        CARGO_TARGET_DIR="$work/target-$variant" NUTS_SIMD_JSON=0 \
+            NUTS_TURBO_OUT="$bin/$variant" "$work/$variant/scripts/build-turbo.sh"
     done
+    export CARGO_TARGET_DIR="$work/target-current"
     NUTS_SIMD_JSON=0 NUTS_TURBO_OUT="$bin/grouped" scripts/build-turbo.sh
     NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/simd" scripts/build-turbo.sh
     check_source "$inputs"
+    check_binaries "$bin/mimalloc" "$bin/ld" "$bin/shared" "$bin/grouped" "$bin/simd"
     python3 scripts/benchmark.py --no-go --out "$out/paths.json" \
         --rust "base=$bin/mimalloc" --rust "ld=$bin/ld" --rust "shared=$bin/shared" \
         --rust "grouped=$bin/grouped" --rust "simd=$bin/simd"
@@ -91,6 +111,7 @@ allocator_comparison() {
     NUTS_ALLOCATOR=jemalloc NUTS_SIMD_JSON=1 NUTS_TURBO_OUT="$bin/late-jemalloc" scripts/build-turbo.sh
     cp "$bin/simd" "$bin/late-mimalloc"
     check_source "$inputs"
+    check_binaries "$bin/late-native" "$bin/late-mimalloc" "$bin/late-jemalloc"
     python3 scripts/benchmark.py --no-go --out "$out/allocators.json" \
         --rust "native=$bin/late-native" --rust "mimalloc=$bin/late-mimalloc" --rust "jemalloc=$bin/late-jemalloc"
 }
@@ -102,11 +123,15 @@ final_comparison() {
     scripts/build-pgo.sh
     check_source "$inputs"
     turbo="$CARGO_TARGET_DIR/turbo/bin/nuts-node"
+    check_binaries "$bin/late-$base" "$turbo"
     profile=$(cat "$CARGO_TARGET_DIR/turbo/profile-path")
     NUTS_PROFILE_USE="$profile" scripts/build-turbo.sh bench
     python3 scripts/bench_report.py --save-criterion "$out/criterion-r2.json" --simd
     python3 scripts/benchmark.py --no-go --out "$out/pgo.json" --rust "plain=$bin/late-$base" --rust "pgo=$turbo"
     python3 scripts/benchmark.py --out "$out/http.json" --rust "r1=$bin/r1" --rust "r2=$turbo"
+    python3 scripts/bench_distinct.py --r1 "$bin/r1" --r2 "$turbo" --out "$out/distinct.json"
+    python3 scripts/benchmark.py --no-go --only s2s --connections 1 --out "$out/serial.json" \
+        --rust "shared=$bin/shared" --rust "grouped=$bin/grouped"
     python3 scripts/bench_report.py --results "$out" --allocator "$base"
 }
 
