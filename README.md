@@ -143,7 +143,7 @@ All workspace crates forbid unsafe Rust. Third-party dependencies include native
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo test --locked --workspace --all-targets
 scripts/integration.sh
 ```
 

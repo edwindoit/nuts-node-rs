@@ -35,8 +35,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 if [ -n "$features" ]; then
     cargo clippy --workspace --all-targets --locked --features "$features" -- -D warnings
 fi
-cargo test "$@" --workspace --locked --features "$features"
-cargo test "$@" --locked -p nuts-node --features "$features" --bench hot_paths
+cargo test "$@" --workspace --all-targets --locked --features "$features"
+cargo test "$@" --workspace --doc --locked --features "$features"
 if [ -n "${NUTS_TEST_DATABASE:-}" ]; then
     cargo test "$@" -p nuts-storage --locked --features "$core_features" postgres -- --ignored
 fi
