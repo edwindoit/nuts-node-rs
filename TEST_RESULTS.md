@@ -8,12 +8,12 @@ These results apply to the pinned [Nuts Node v6.2.23](https://github.com/nuts-fo
 
 Release 1 passed the native suite in debug and release builds. A clean debug rebuild reproduced all 171 process checks. The archived [Release 1 measurements](benchmarks/measurements-r1.json) record the original binary digests.
 
-Release 2 passed the full portable release suite on SQLite and a new PostgreSQL cluster. All 171 process checks passed, including repeated checks with different peers and databases. The five additional Rust tests cover byte-exact JSON encoding, JSON-LD signature revalidation on cache hits, rollback of grouped claims, expiry and duplicate handling under contention, and the remaining lease time after delayed discovery acquisition.
+Release 2 passed the full portable release suite on SQLite and a new PostgreSQL cluster. All 171 process checks passed, including repeated checks with different peers and databases. The six additional Rust tests cover byte-exact JSON encoding, compact storage of cached token bodies, JSON-LD signature revalidation on cache hits, rollback of grouped claims, expiry and duplicate handling under contention, and the remaining lease time after delayed discovery acquisition.
 
 | Check | Result |
 |---|---|
 | Rust format and Clippy | Passed with all workspace targets and warnings denied |
-| Rust unit and integration tests | 68 passed by default. All 5 tests requiring database or reference fixtures passed separately. 73 in total |
+| Rust unit and integration tests | 69 passed by default. All 5 tests requiring database or reference fixtures passed separately. 74 in total |
 | Criterion | Ten portable checks passed. [Benchmarks](BENCHMARKS.md) gives the measured timings |
 | Unsafe code | All 18 workspace targets declare `#![forbid(unsafe_code)]`. The workspace lint also forbids unsafe code |
 | TLS dependency tree | No OpenSSL or native-tls package in the workspace graph with all features enabled |
