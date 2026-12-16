@@ -31,10 +31,12 @@ pub fn check_times(claims: &Value, skew: i64, require_exp: bool) -> Result<()> {
     Ok(())
 }
 pub fn audience(claims: &Value, expected: &str) -> bool {
+    let audiences = values(&claims["aud"]);
     !expected.is_empty()
-        && values(&claims["aud"])
+        && audiences
             .iter()
-            .any(|a| a.as_str() == Some(expected))
+            .all(|a| a.as_str().is_some_and(|value| !value.is_empty()))
+        && audiences.iter().any(|a| a.as_str() == Some(expected))
 }
 
 fn validate_header(header: &Value, detached: bool) -> Result<Option<PublicKey>> {

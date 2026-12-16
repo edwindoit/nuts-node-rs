@@ -117,6 +117,35 @@ fn not_found() -> Response {
 fn server_error(_: Error) -> Response {
     failure(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
 }
+/// Parse the two v6 credential flows' bearer grants before constructing an
+/// Authorization header or signing issuer-supplied data. The code flow permits
+/// an absent challenge. The pre-authorized flow additionally requires it.
+pub fn credential_grant(reply: &Value) -> Result<(&str, Option<&str>)> {
+    let bearer = field(reply, "access_token")?;
+    let token = bearer.trim_end_matches('=');
+    let nonce = reply
+        .get("c_nonce")
+        .map(|_| field(reply, "c_nonce"))
+        .transpose()?;
+    if reply.get("error").is_some()
+        || !field(reply, "token_type")?.eq_ignore_ascii_case("bearer")
+        || bearer.len() > 8192
+        || token.is_empty()
+        || !token.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+        || nonce.is_some_and(|s| s.len() > 1024 || s.chars().any(char::is_control))
+        || nonce.is_none() && reply.get("c_nonce_expires_in").is_some()
+        || ["expires_in", "c_nonce_expires_in"].iter().any(|name| {
+            reply
+                .get(name)
+                .is_some_and(|value| value.as_i64().is_none_or(|t| !(1..=86400).contains(&t)))
+        })
+    {
+        return Err(Error::upstream("invalid credential grant"));
+    }
+    Ok((bearer, nonce))
+}
 fn definition(c: &Credential) -> Value {
     json!({"@context":values(&c.document["@context"]),"type":values(&c.document["type"])})
 }
@@ -344,8 +373,8 @@ impl Vcr {
             .form(&[("grant_type", GRANT), ("pre-authorized_code", code)]);
         let response = self.issuance.http.send(req).await?.success()?;
         let token = strict_json(&response.body)?;
-        let bearer = field(&token, "access_token")?;
-        let nonce = field(&token, "c_nonce")?;
+        let (bearer, nonce) = credential_grant(&token)?;
+        let nonce = nonce.ok_or_else(invalid)?;
         let signer = self.vdr.signer(holder).await?;
         let claims = json!({"aud":[issuer],"iat":now(),"nonce":nonce});
         let jwt = signer.key.jws(
@@ -391,6 +420,7 @@ impl Vcr {
         let claims = jws.claims(&key)?;
         check_times(&claims, 5, false)?;
         if claims["iat"].as_i64().is_none_or(|t| t < now() - 60)
+            || claims.get("iss").is_some_and(|s| s != holder)
             || !audience(&claims, issuer)
             || !secret_eq(&digest(field(&claims, "nonce")?), expected)
         {
@@ -461,11 +491,13 @@ async fn credential(
     let Ok(identifier) = v.vci_identifier(&did, true).await else {
         return not_found();
     };
-    let Some((_, token)) = headers
-        .get(header::AUTHORIZATION)
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let Some((_, token)) = authorization
+        .next()
+        .filter(|_| authorization.next().is_none())
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .filter(|(k, t)| k.eq_ignore_ascii_case("bearer") && !t.is_empty())
+        .filter(|(k, t)| k.eq_ignore_ascii_case("bearer") && t.len() == 43)
     else {
         return failure(StatusCode::UNAUTHORIZED, "invalid_token");
     };
@@ -574,6 +606,32 @@ async fn offer(State(v): State<Vcr>, Path(did): Path<String>, RawQuery(q): RawQu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bearer_grants_do_not_accept_ambiguous_or_expired_responses() {
+        let mut grant = json!({"access_token":"abc/+.~_==","token_type":"Bearer"});
+        assert_eq!(credential_grant(&grant).unwrap(), ("abc/+.~_==", None));
+        grant["c_nonce"] = "challenge".into();
+        grant["c_nonce_expires_in"] = 900.into();
+        assert_eq!(credential_grant(&grant).unwrap().1, Some("challenge"));
+        for (field, bad) in [
+            ("token_type", json!("DPoP")),
+            ("access_token", json!("a b")),
+            ("access_token", json!("a=b")),
+            ("access_token", json!("=")),
+            ("access_token", json!("x".repeat(8193))),
+            ("c_nonce", json!("")),
+            ("c_nonce", json!("x".repeat(1025))),
+            ("c_nonce", json!(false)),
+            ("c_nonce_expires_in", json!("60")),
+            ("expires_in", json!(0)),
+            ("expires_in", json!(86401)),
+            ("error", json!("invalid_grant")),
+        ] {
+            let mut mutated = grant.clone();
+            mutated[field] = bad;
+            assert!(credential_grant(&mutated).is_err());
+        }
+    }
     #[test]
     fn escaped_did_port_and_definition_subset() {
         let did = "did:web:localhost%3A443:iam:test";

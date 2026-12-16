@@ -37,22 +37,22 @@ def run(kind):
             def do_GET(self):
                 if self.path=="/.well-known/openid-credential-issuer/issuer":
                     self.reply({"credential_issuer":base,"credential_endpoint":base+"/credential",
-                                "authorization_servers":[base]})
-                elif self.path=="/.well-known/oauth-authorization-server/issuer":
-                    self.reply({"issuer":base,"token_endpoint":base+"/token","authorization_endpoint":base+"/authorize",
+                                "authorization_servers":[server]})
+                elif self.path=="/.well-known/oauth-authorization-server/delegated":
+                    self.reply({"issuer":server,"token_endpoint":server+"/token","authorization_endpoint":server+"/authorize",
                                 "grant_types_supported":["authorization_code"],"response_types_supported":["code"]})
                 else:
                     self.send_error(404)
             def do_POST(self):
                 data=self.rfile.read(int(self.headers["Content-Length"]))
-                if self.path=="/issuer/token":
+                if self.path=="/delegated/token":
                     body=dict(parse_qsl(data.decode()))
                     assert body["client_id"]==client and body["grant_type"]=="authorization_code"
                     assert body["code"]==code and body["redirect_uri"]==client+"/callback"
                     assert pkce(body["code_verifier"])==q["code_challenge"]
                     assert "DPoP" not in self.headers
                     invocations.append("token")
-                    self.reply({"access_token":access,"token_type":"Bearer","expires_in":120,"c_nonce":nonce})
+                    self.reply({"access_token":access,"token_type":"Bearer","expires_in":120,"c_nonce":nonce,**change})
                 elif self.path=="/issuer/credential":
                     assert self.headers["Authorization"]=="Bearer "+access
                     proof=json.loads(data)["proof"]
@@ -63,7 +63,7 @@ def run(kind):
                     jwk=next(m["publicKeyJwk"] for m in doc["verificationMethod"] if m["id"]==h["kid"])
                     subprocess.run([TOOLS/"check-proof"],input=json.dumps({"key":jwk,"proof":jwt}),text=True,check=True)
                     c=claims(jwt)
-                    assert c["iss"]==holder and c["aud"] in ([base],base) and c["nonce"]==nonce
+                    assert c["iss"]==holder and c["aud"] in ([server],server) and c["nonce"]==nonce
                     assert abs(c["iat"]-time.time())<=5
                     invocations.append("credential")
                     self.reply([] if response is None else {"credential":response})
@@ -73,21 +73,24 @@ def run(kind):
             thread=threading.Thread(target=srv.serve_forever,daemon=True)
             thread.start()
             base="http://localhost:"+str(srv.server_port)+"/issuer"
+            server="http://localhost:"+str(srv.server_port)+"/delegated"
             client=wallet.identity+"/oauth2/org"
             request={"wallet_did":holder,"issuer":base,"redirect_uri":APP,"authorization_details":details}
             try:
                 wallet.internal(path,"POST",request|{"wallet_did":did},status=400)
                 valid=issue(issuer,did,holder,"jwt_vc",False)
                 wrong=issue(issuer,did,did,"jwt_vc",False)
-                variants=[wrong,modify(valid,"vc"),valid]
+                variants=[(wrong,{}),(modify(valid,"vc"),{}),(valid,{})]
                 if kind=="rust":
-                    variants.insert(0,None)
-                for response in variants:
+                    invalid=[{"token_type":"DPoP"},{"expires_in":0},{"c_nonce":23},{"access_token":"a b"},
+                             {"c_nonce_expires_in":-1},{"error":"invalid_grant"}]
+                    variants=[(None,{})]+[(valid,change) for change in invalid]+variants
+                for response,change in variants:
                     invocations.clear()
                     code,access,nonce=(secrets.token_urlsafe(32) for _ in range(3))
                     start=wallet.internal(path,"POST",request)
                     authorize=start["redirect_uri"]
-                    assert authorize.startswith(base+"/authorize?")
+                    assert authorize.startswith(server+"/authorize?")
                     q=params(authorize)
                     assert q["client_id"]==client and q["client_id_scheme"]=="entity_id"
                     assert q["response_type"]=="code" and q["redirect_uri"]==client+"/callback"
@@ -95,9 +98,9 @@ def run(kind):
                     assert json.loads(q["authorization_details"])==details
                     url=q["redirect_uri"]+"?"+urlencode({"state":q["state"],"code":code})
                     target,_=get(wallet,url)
-                    assert invocations==["token","credential"]
+                    assert invocations==(["token"] if change else ["token","credential"])
                     stored=wallet.internal(B+"/holder/org/vc")
-                    if response==valid:
+                    if response==valid and not change:
                         assert target==APP and stored==[valid]
                     else:
                         assert urlsplit(target).hostname==urlsplit(APP).hostname
@@ -107,7 +110,7 @@ def run(kind):
             finally:
                 srv.shutdown()
                 thread.join()
-    print("PASS  OpenID4VCI authorization code",kind,"PKCE, nonce, proof, issuer signature and subject")
+    print("PASS  OpenID4VCI authorization code",kind,"delegated server, PKCE, nonce, proof, issuer signature and subject")
 
 if __name__=="__main__":
     for kind in ("rust","go"):

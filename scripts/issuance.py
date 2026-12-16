@@ -36,8 +36,8 @@ def rust_offer(mode,node,workdir,cid):
         cmd.extend(identity_flags(node))
     return subprocess.check_output(cmd,cwd=workdir,text=True,timeout=30)
 
-def sign(holder,issuer,nonce):
-    claims={"iat":int(time.time()),"aud":[issuer.identifier],"nonce":nonce}
+def sign(holder,issuer,nonce,**updates):
+    claims={"iat":int(time.time()),"aud":[issuer.identifier],"nonce":nonce,**updates}
     body={"kid":holder.kid,"headers":{"typ":"openid4vci-proof+jwt"},
           "payload":base64.b64encode(json.dumps(claims).encode()).decode()}
     return holder.internal("/internal/crypto/v1/sign_jws","POST",body)
@@ -54,20 +54,26 @@ def single_use(a,b,workdir):
     assert results.count({"error":"invalid_grant"})==11
     token=next(r for r in results if "access_token" in r)
     assert token["token_type"]=="bearer" and token["expires_in"]==900
-    def request(proof):
+    def request(proof,extra=None):
         return a.public(a.n2n+"/openid4vci/credential","POST",offer["credentials"][0]|{"proof":{"proof_type":"jwt","jwt":proof}},
-                        {"Authorization":"Bearer "+token["access_token"]},status=None)
+                        {"Authorization":"Bearer "+token["access_token"],**(extra or {})},status=None)
     stale=sign(b,a,token["c_nonce"])
+    assert request(stale,{"authorization":"Bearer wrong"})=={"error":"invalid_token"}
     err=request(sign(a,a,token["c_nonce"]))
     assert err["error"]=="invalid_proof" and err["c_nonce"]!=token["c_nonce"]
     err=request(stale)
     assert err["error"]=="invalid_proof"
-    proof=sign(b,a,err["c_nonce"])
+    for changes in ({"iat":int(time.time())-90},{"iat":int(time.time())+90},
+                    {"iss":a.did},{"aud":[b.identifier]},{"aud":[a.identifier,2]}):
+        nonce=err["c_nonce"]
+        err=request(sign(b,a,nonce,**changes))
+        assert err["error"]=="invalid_proof" and err["c_nonce"]!=nonce
+    proof=sign(b,a,err["c_nonce"],iss=b.did)
     with ThreadPoolExecutor(6) as pool:
         results=list(pool.map(request,[proof]*12))
     assert results.count({"format":"ldp_vc","credential":vc})==1
     assert results.count({"error":"invalid_token"})==11
-    print("PASS  single-use grants, wrong holder, proof rotation and concurrent replay")
+    print("PASS  single-use grants, duplicate auth, wrong holder, stale, future and mixed claims, rotation and concurrent replay")
 
 def deliver(sender,receiver,directory,organization=False):
     # Same subject and purpose as e2e-tests/util.sh createAuthCredential.

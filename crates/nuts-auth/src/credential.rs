@@ -52,9 +52,10 @@ impl Auth {
         endpoint: &str,
         token: &Value,
     ) -> Result<()> {
+        let (bearer, nonce) = nuts_vcr::openid4vci::credential_grant(token)?;
         let signer = self.0.vcr.vdr.signer(did).await?;
         let mut claims = json!({"iss":did,"aud":[issuer],"iat":now()});
-        if let Some(n) = token["c_nonce"].as_str().filter(|v| !v.is_empty()) {
+        if let Some(n) = nonce {
             claims["nonce"] = n.into()
         }
         let proof = signer.key.jws(
@@ -66,7 +67,7 @@ impl Auth {
             .0
             .http
             .request(Method::POST, endpoint)?
-            .bearer_auth(field(token, "access_token")?)
+            .bearer_auth(bearer)
             .json(&json!({"proof":{"proof_type":"jwt","jwt":proof}}));
         let reply = self.0.http.send(request).await?.success()?;
         let mut body = strict_json(&reply.body)?;
