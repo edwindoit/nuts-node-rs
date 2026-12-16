@@ -14,6 +14,21 @@ fn failed() -> Error {
     )
 }
 
+// A queued claim consumes part of its lease before the caller can start.
+// The database records whole seconds. Leave a second for clock rounding.
+fn publish_budget(expires: i64, at: i64) -> Duration {
+    Duration::from_secs((expires - at - 1).clamp(0, 30) as u64)
+}
+
+#[test]
+fn delayed_claim_shortens_publication_budget() {
+    let expires = 100 + 45;
+    assert_eq!(publish_budget(expires, 100), Duration::from_secs(30));
+    assert_eq!(publish_budget(expires, 120), Duration::from_secs(24));
+    assert!(publish_budget(expires, 144).is_zero());
+    assert!(publish_budget(expires, 146).is_zero());
+}
+
 impl Discovery {
     fn request(&self, s: &Service, method: Method) -> Result<RequestBuilder> {
         let host = &s.endpoint[Position::BeforeHost..Position::AfterPort];
@@ -142,7 +157,11 @@ impl Discovery {
         let db = &self.0.db;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut delay = Duration::from_millis(20);
-        while !db.claim(LEASE, &key, &owner, now() + 45).await? {
+        let expires = loop {
+            let expires = now() + 45;
+            if db.claim(LEASE, &key, &owner, expires).await? {
+                break expires;
+            }
             if scheduled {
                 return Ok(());
             }
@@ -151,10 +170,15 @@ impl Discovery {
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_millis(200));
-        }
-        let result = tokio::time::timeout(Duration::from_secs(30), work)
-            .await
-            .unwrap_or_else(|_| Err(failed()));
+        };
+        let budget = publish_budget(expires, now());
+        let result = if budget.is_zero() {
+            Err(failed())
+        } else {
+            tokio::time::timeout(budget, work)
+                .await
+                .unwrap_or_else(|_| Err(failed()))
+        };
         if !db.transition(LEASE, &key, &owner, None).await? {
             return Err(failed());
         }
