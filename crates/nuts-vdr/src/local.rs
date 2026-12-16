@@ -32,6 +32,24 @@ impl Vdr {
             .await?
             .ok_or_else(subject_missing)
     }
+    /// IAM in strict mode requires an active signing document. Keep the
+    /// historical subject mapping for administrative reads after deactivation.
+    pub async fn active_subject_did(&self, subject: &str) -> Result<String> {
+        sqlx::query_scalar(
+            "SELECT d.id FROM did d WHERE d.subject=$1 AND EXISTS (
+                 SELECT 1 FROM did_document_to_verification_method vm
+                 WHERE vm.did_document_id=(
+                     SELECT v.id FROM did_document_version v WHERE v.did=d.id
+                     ORDER BY v.version DESC LIMIT 1
+                 )
+             )",
+        )
+        .bind(subject)
+        .fetch_optional(self.db.pool())
+        .instrument(self.db.sql_span("SELECT"))
+        .await?
+        .ok_or_else(subject_missing)
+    }
     pub async fn subject_for(&self, did: &str) -> Result<String> {
         sqlx::query_scalar("SELECT subject FROM did WHERE id=$1")
             .bind(did)

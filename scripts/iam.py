@@ -144,6 +144,15 @@ def interop(server,client,postgres=False):
                 fake=deepcopy(EMP)
                 fake["credentialSubject"]["id"]=did
                 b.internal(path,"POST",{"authorization_server":issuer,"scope":"test","credentials":[fake]},status=400)
+            # The pinned subject existence check still sees inactive rows in
+            # development. Strict Rust deployments reject both uses, covered
+            # by pg_tls.py and the cache regression test in nuts-auth.
+            bearer={"authorization_server":issuer,"scope":"web","token_type":"Bearer"}
+            a.internal("/internal/vdr/v2/subject/"+subject,"DELETE",status=204)
+            fresh=b.internal(path,"POST",bearer,{"Cache-Control":"no-cache"})
+            assert fresh["access_token"]!=res["access_token"]
+            b.internal("/internal/vdr/v2/subject/"+client,"DELETE",status=204)
+            assert b.internal(path,"POST",bearer)["access_token"]==fresh["access_token"]
     print("PASS  RFC021",b.kind,"->",a.kind,"PostgreSQL" if postgres else "SQLite", "JWT, LD, employee, Bearer, DPoP, introspection")
 
 def external():

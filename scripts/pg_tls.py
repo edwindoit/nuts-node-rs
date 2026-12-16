@@ -64,9 +64,19 @@ def main():
                     assert node.internal(ROUTE,headers=auth)=={"strict":[doc["id"]]}
                     body={"kid":doc["assertionMethod"][0],"claims":{"iss":doc["id"]}}
                     assert node.internal("/internal/crypto/v1/sign_jwt","POST",body,auth).count(".")==2
+                    assert node.public("/oauth2/strict/oauth-client")["client_id_scheme"]=="entity_id"
+                    node.internal(ROUTE+"/strict","DELETE",headers=auth,status=204)
+                    assert node.internal(ROUTE+"/strict",headers=auth)==[doc["id"]]
+                    node.public("/oauth2/strict/oauth-client",status=400)
+                    node.internal("/internal/crypto/v1/sign_jwt","POST",body,auth,status=400)
+                    endpoint="/internal/auth/v2/strict/request-service-access-token"
+                    result=node.internal(endpoint,"POST",{"scope":"s","authorization_server":node.identity+"/oauth2/strict"},auth,status=400)
+                    assert "subject not found" in result["detail"]
+                    assert node.public("/oauth2/strict/token","POST","grant_type=invalid",
+                                       {"Content-Type":"application/x-www-form-urlencoded"},status=400)["error"]=="invalid_request"
             finally:
                 proxy.terminate()
-    print("PASS  strict profile with PostgreSQL mTLS, hostname, CA, client certificate and restart")
+    print("PASS  strict profile with PostgreSQL mTLS, hostname, CA, client certificate, restart and deactivation")
 
 
 if __name__ == "__main__":

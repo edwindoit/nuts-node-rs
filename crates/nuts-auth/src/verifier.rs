@@ -289,6 +289,9 @@ pub(super) async fn response(
     if params.get("state").is_none() {
         return Err(OAuth::invalid("missing state"));
     }
+    if a.0.strict {
+        a.subject(&subject).await.map_err(|_| stale())?;
+    }
     let target = a.respond(&subject, &params).await?;
     Ok(Json(json!({"redirect_uri":target})))
 }

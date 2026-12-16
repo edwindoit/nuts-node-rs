@@ -84,6 +84,43 @@ async fn token_projection_and_cache_miss() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn strict_subject_check_precedes_client_cache() -> Result<()> {
+    let (_dir, mut auth) = fixture().await?;
+    let subject = "subject";
+    let did = auth.subject(subject).await?;
+    auth.0.vcr.vdr.add_method(subject).await?;
+    let request = json!({"authorization_server":auth.issuer(subject),"scope":"service","token_type":"Bearer"});
+    let cache_key = nuts_core::digest(serde_json::to_vec(&(subject, &did, &request))?);
+    let response = json!({"access_token":nuts_core::random_token(),"token_type":"Bearer"});
+    auth.0.received.insert(
+        cache_key,
+        Arc::new(access::Received::parse(&response, "service", None)?),
+    );
+    let cached = |auth: Auth| {
+        let request = request.clone();
+        async move {
+            service::request(
+                axum::extract::State(auth),
+                axum::extract::Path(subject.into()),
+                HeaderMap::new(),
+                Bytes::from(request.to_string()),
+            )
+            .await
+        }
+    };
+    Arc::get_mut(&mut auth.0).unwrap().strict = true;
+    assert_eq!(cached(auth.clone()).await?.status(), StatusCode::OK);
+    auth.0.vcr.vdr.deactivate(subject).await?;
+    assert_eq!(
+        cached(auth.clone()).await.unwrap_err().status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(auth.0.vcr.vdr.subject_did(subject).await?, did);
+    Arc::get_mut(&mut auth.0).unwrap().strict = false;
+    assert_eq!(cached(auth).await?.status(), StatusCode::OK);
+    Ok(())
+}
+#[tokio::test]
 async fn bound_metadata_origins() -> Result<()> {
     let (_dir, a) = fixture().await?;
     let issuer = a.issuer("subject");

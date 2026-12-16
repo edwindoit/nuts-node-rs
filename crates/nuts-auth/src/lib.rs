@@ -87,7 +87,13 @@ impl Auth {
         format!("{}/oauth2/{subject}", self.0.base)
     }
     async fn subject(&self, subject: &str) -> Result<String> {
-        self.0.vcr.vdr.subject_did(subject).await.map_err(|e| {
+        let vdr = &self.0.vcr.vdr;
+        let result = if self.0.strict {
+            vdr.active_subject_did(subject).await
+        } else {
+            vdr.subject_did(subject).await
+        };
+        result.map_err(|e| {
             if e.status == StatusCode::NOT_FOUND {
                 Error::invalid("invalid_request - subject not found")
             } else {
