@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +24,13 @@ type config struct {
 	URL, Method, Body, ContentType, Expected string
 	Connections, WarmupMS, MeasureMS         int
 	FreshToken                               bool
+	// Bodies replaces Body with a pool of distinct requests. The first
+	// WarmupBodies are only used to warm up, so the others arrive unseen.
+	Bodies       []string
+	WarmupBodies int
+	// Mode selects from the pool: "once" sends each body at most once, "zipf"
+	// repeats a few bodies often and most rarely.
+	Mode string
 }
 type sample struct {
 	elapsed time.Duration
@@ -36,8 +45,13 @@ func must(err error) {
 
 func main() {
 	var cfg config
-	must(json.NewDecoder(io.LimitReader(os.Stdin, 4<<20)).Decode(&cfg))
-	req, err := http.NewRequest(cfg.Method, cfg.URL, strings.NewReader(cfg.Body))
+	must(json.NewDecoder(io.LimitReader(os.Stdin, 256<<20)).Decode(&cfg))
+	if len(cfg.Bodies) == 0 {
+		cfg.Bodies = []string{cfg.Body}
+	} else if cfg.WarmupBodies < 1 || cfg.WarmupBodies >= len(cfg.Bodies)-1 || (cfg.Mode != "once" && cfg.Mode != "zipf") {
+		log.Fatal("invalid request pool")
+	}
+	req, err := http.NewRequest(cfg.Method, cfg.URL, nil)
 	must(err)
 	u := req.URL
 	if u.Scheme != "http" || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") || u.Port() == "" || u.User != nil ||
@@ -52,9 +66,20 @@ func main() {
 	if cfg.FreshToken {
 		req.Header.Set("Cache-Control", "no-cache")
 	}
-	var wire bytes.Buffer
-	must(req.Write(&wire))
-	request := wire.Bytes()
+	requests := make([][]byte, len(cfg.Bodies))
+	for i, body := range cfg.Bodies {
+		one, err := http.NewRequest(cfg.Method, cfg.URL, strings.NewReader(body))
+		must(err)
+		one.Header = req.Header
+		var wire bytes.Buffer
+		must(one.Write(&wire))
+		requests[i] = wire.Bytes()
+	}
+	warm, pool := requests, requests
+	if cfg.WarmupBodies > 0 {
+		warm, pool = requests[:cfg.WarmupBodies], requests[cfg.WarmupBodies:]
+	}
+	var next atomic.Int64
 	marker := []byte(cfg.Expected)
 
 	var ready sync.WaitGroup
@@ -64,7 +89,7 @@ func main() {
 	var begin, stop time.Time
 	// One bucket per microsecond. Refuse to publish clipped percentiles.
 	const maxUS = 1_000_000
-	for range cfg.Connections {
+	for id := range cfg.Connections {
 		go func() {
 			conn, err := net.DialTimeout("tcp", "127.0.0.1:"+u.Port(), 3*time.Second)
 			must(err)
@@ -72,7 +97,7 @@ func main() {
 			must(conn.SetDeadline(time.Now().Add(time.Duration(cfg.WarmupMS+cfg.MeasureMS)*time.Millisecond + 10*time.Second)))
 			reader := bufio.NewReaderSize(conn, 16384)
 			var body bytes.Buffer
-			roundTrip := func() {
+			roundTrip := func(request []byte) {
 				n, err := conn.Write(request)
 				must(err)
 				if n != len(request) {
@@ -107,14 +132,32 @@ func main() {
 			}
 			histogram := make([]uint32, maxUS+1)
 			warmEnd := time.Now().Add(time.Duration(cfg.WarmupMS) * time.Millisecond)
-			for time.Now().Before(warmEnd) {
-				roundTrip()
+			for i := id; time.Now().Before(warmEnd); i++ {
+				roundTrip(warm[i%len(warm)])
+			}
+			// pick returns nil when every body in the pool has been sent.
+			pick := func() []byte { return pool[0] }
+			switch cfg.Mode {
+			case "once":
+				pick = func() []byte {
+					if i := next.Add(1) - 1; i < int64(len(pool)) {
+						return pool[i]
+					}
+					return nil
+				}
+			case "zipf":
+				zipf := rand.NewZipf(rand.New(rand.NewSource(int64(id))), 1.1, 1, uint64(len(pool)-1))
+				pick = func() []byte { return pool[zipf.Uint64()] }
 			}
 			ready.Done()
 			<-start
 			t := time.Now()
 			for t.Before(stop) {
-				roundTrip()
+				request := pick()
+				if request == nil {
+					break
+				}
+				roundTrip(request)
 				end := time.Now()
 				us := (end.Sub(t).Nanoseconds() + 999) / 1000
 				histogram[min(us, maxUS)]++
