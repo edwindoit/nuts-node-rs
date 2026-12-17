@@ -42,6 +42,8 @@ The PGO script builds an instrumented server and runs all six HTTP workloads wit
 
 To reproduce the [benchmark report](BENCHMARKS.md), use a full checkout with the `v6.2.23-r1` tag and run `scripts/compare-r2.sh` on an otherwise idle host. The `build` stage compares the baseline, CPU and allocators. The `paths` stage measures individual code changes. The `allocators` stage repeats the allocator comparison with those changes. The `final` stage runs PGO, Criterion and the three-way HTTP comparison. Each stage reads its predecessors’ results in `${CARGO_TARGET_DIR:-target}/release-bench` or `NUTS_BENCH_DIR`. The final stage writes the report and raw data. Run `python3 scripts/bench_report.py --replay` to regenerate the report without running benchmarks.
 
+The two credential workloads in that report verify one credential repeatedly, so they mostly measure a warm digest cache for JSON-LD. `python3 scripts/bench_pool.py --out pool.json` compares Go and Rust on 8,000 distinct credentials per format from 50 issuers, verified once, with skewed reuse, and repeated. It uses the same `ORACLE` and `RUST_NODE` binaries as the other scripts.
+
 ## Local check
 
 Run the following commands from the repository root in a clean shell. Use free ports on the loopback interface. This example starts a development node without internal authentication, remote denylist downloads or external credentials. Use only disposable test data.
