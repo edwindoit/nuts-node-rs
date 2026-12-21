@@ -8,13 +8,15 @@ These results apply to the pinned [Nuts Node v6.2.23](https://github.com/nuts-fo
 
 Release 1 passed the native suite in debug and release builds. A clean debug rebuild reproduced all 171 process checks. The archived [Release 1 measurements](benchmarks/measurements-r1.json) record the original binary digests.
 
-Release 2 passed the full portable release suite on SQLite and a new PostgreSQL cluster. All 171 process checks passed, including repeated checks with different peers and databases. The six additional Rust tests cover byte-exact JSON encoding, compact storage of cached token bodies, JSON-LD signature revalidation on cache hits, rollback of grouped claims, expiry and duplicate handling under contention, and the remaining lease time after delayed discovery acquisition.
+Release 2 passed the full native suite with both the portable and PGO turbo builds. Each run used SQLite and a new PostgreSQL cluster. All 171 process checks passed in each run, including repeated checks with different peers and databases. The turbo process tests used the same executable as the [three-way benchmark](benchmarks/measurements-r2.json), with SHA-256 `24311992c6da7e7e4a27b9a6fe91c347d27d2f6cc1691ee162973da8e3004c1b`. This executable uses `panic=abort`. Both SIGTERM and SIGINT exited successfully, and the server could resolve the previously created DID after restart.
+
+The Rust test harness uses the release profile with unwinding. The turbo run enabled `alloc-mimalloc` and `simd-json`. All 68 original Rust tests passed. The six additional tests cover byte-exact JSON encoding, compact storage of cached token bodies, JSON-LD signature revalidation on cache hits, rollback of grouped claims, expiry and duplicate handling under contention, and the remaining lease time after delayed discovery acquisition.
 
 | Check | Result |
 |---|---|
 | Rust format and Clippy | Passed with all workspace targets and warnings denied |
 | Rust unit and integration tests | 69 passed by default. All 5 tests requiring database or reference fixtures passed separately. 74 in total |
-| Criterion | Ten portable checks passed. [Benchmarks](BENCHMARKS.md) gives the measured timings |
+| Criterion | 10 portable checks and 16 turbo checks passed. The six extra checks compare two encoders on three payloads. [Benchmarks](BENCHMARKS.md) gives the measured timings |
 | Unsafe code | All 18 workspace targets declare `#![forbid(unsafe_code)]`. The workspace lint also forbids unsafe code |
 | TLS dependency tree | No OpenSSL or native-tls package in the workspace graph with all features enabled |
 | Generated inventory | All 105 OpenAPI operations and 105 Go configuration entries classified |
